@@ -9,8 +9,9 @@ p+2..p+9 (state q predicts token q+1). Token p+1 comes from the target's own sta
 round: leading drafted tokens equal to the target's own top-1, plus the target's bonus token, so at most k+1 = 9.
 
 Modes: det (predict z_t+1 directly) and flow (rectified flow from noise to z_t+1, conditioned on z_t, Euler
-sampling with --nfe steps). Loss: MSE in normalised latent space + dec_w * KL(target || decoded) through the frozen
-decoder and head on the next chunk's final row ("trained to match the true planning latents of the next k").
+sampling with --nfe steps). Loss: lat_w * MSE in normalised latent space + dec_w * cross-entropy on the target's
+top-1 tokens through the frozen decoder and head on the next chunk's final row ("trained to match the true planning
+latents of the next k").
 
 Reported on dev (non-overlapping rounds): accepted per round for
   pred    : the search network's z_t+1
@@ -90,7 +91,8 @@ def main():
     ap.add_argument("--lr", type=float, default=3e-4)
     ap.add_argument("--d", type=int, default=512)
     ap.add_argument("--depth", type=int, default=6)
-    ap.add_argument("--dec_w", type=float, default=1.0)
+    ap.add_argument("--dec_w", type=float, default=1.0, help="weight of the token loss through the frozen decoder (0: latent only)")
+    ap.add_argument("--lat_w", type=float, default=1.0, help="weight of the latent MSE (0: decoder/token loss only)")
     ap.add_argument("--nfe", type=int, default=8)
     ap.add_argument("--hist", type=int, default=1, help="number of past chunk latents the search network reads")
     ap.add_argument("--smoke", action="store_true")
@@ -218,7 +220,7 @@ def main():
                 v = net(zc, xt, t).float()
                 lat = F.mse_loss(v, z1 - x0)
                 z1h = xt + (1 - t)[:, None, None] * v
-        loss = lat
+        loss = args.lat_w * lat
         kl = torch.zeros((), device=dev)
         if args.dec_w:                          # decoded next chunk must give the target's own next 8 tokens
             lq = logp(dec_final(z1h * zs + zm).flatten(0, 1))
@@ -235,7 +237,9 @@ def main():
             print(json.dumps(r), flush=True)
             if not np.isfinite(loss.item()):
                 raise SystemExit("non-finite loss")
-    tag = f"{args.ae}_{args.mode}{f'_h{args.hist}' if args.hist > 1 else ''}{'_smoke' if args.smoke else ''}"
+    tag = (f"{args.ae}_{args.mode}{f'_h{args.hist}' if args.hist > 1 else ''}"
+           f"{f'_lat{args.lat_w:g}' if args.lat_w != 1 else ''}{f'_dec{args.dec_w:g}' if args.dec_w != 1 else ''}"
+           f"{'_smoke' if args.smoke else ''}")
     if not args.smoke:
         torch.save({"model": net.state_dict(), "args": vars(args), "zm": zm.cpu(), "zs": zs.cpu()},
                    os.path.join(CKPT, f"stage2_{tag}.pt"))
