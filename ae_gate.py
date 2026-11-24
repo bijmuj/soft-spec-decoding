@@ -23,6 +23,10 @@ Head feature (--headfeat): the encoder also receives, for each final-row positio
 state's own top-1 token. This is a deterministic function of the input state (one product with the frozen head), so
 it adds no outside information. It spares the encoder from having to find the argmax over 151,936 tokens itself.
 
+Checkpoints: every --save_every steps the model, optimiser, scheduler, step and RNG states go to
+ckpt/ae_<name>.partial.pt (written atomically). Rerunning the same command resumes from it; --fresh ignores it.
+The model init is seeded with --seed (runs before this change were unseeded).
+
 Run:    python ae_gate.py --name z1024_full --zdim 1024 [--rows final] [--smoke]
 Output: results/ae_gate_<name>.json, ckpt/ae_<name>.pt
 """
@@ -165,8 +169,12 @@ def main():
     ap.add_argument("--mid_w", type=float, default=0.1, help="weight of masked MSE on the middle rows")
     ap.add_argument("--ce", type=float, default=0.0, help="weight of cross-entropy on the target's top-1 token")
     ap.add_argument("--headfeat", action="store_true", help="encoder also gets the head row of each state's top-1")
+    ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--save_every", type=int, default=1000, help="steps between resumable checkpoints")
+    ap.add_argument("--fresh", action="store_true", help="ignore an existing partial checkpoint")
     ap.add_argument("--smoke", action="store_true")
     args = ap.parse_args()
+    torch.manual_seed(args.seed)
     cache = os.path.join(DATA, "cache_smoke" if args.smoke else args.cache)
     if args.smoke:
         args.steps, args.B = 30, 8
@@ -202,8 +210,33 @@ def main():
     print(f"params {sum(p.numel() for p in model.parameters()) / 1e6:.1f}M  train windows {len(tr.starts)}  "
           f"masked dims {[int(s[2].sum()) for s in stats]}", flush=True)
     t0, log = time.time(), []
+    os.makedirs(CKPT, exist_ok=True)
+    part = os.path.join(CKPT, f"ae_{args.name}{'_smoke' if args.smoke else ''}.partial.pt")
+    start = 0
+    if os.path.exists(part) and not args.fresh:
+        ck = torch.load(part, map_location="cpu", weights_only=False)
+        diff = {kk: (ck["args"].get(kk), v) for kk, v in vars(args).items()
+                if kk not in ("fresh", "save_every") and ck["args"].get(kk) != v}
+        if diff:
+            raise SystemExit(f"partial checkpoint {part} has different args {diff}; use --fresh to start over")
+        model.load_state_dict(ck["model"])
+        opt.load_state_dict(ck["opt"])
+        sched.load_state_dict(ck["sched"])
+        torch.set_rng_state(ck["rng"])
+        torch.cuda.set_rng_state(ck["cuda_rng"])
+        start, log = ck["step"], ck["log"]
+        print(f"resumed from {part} at step {start}", flush=True)
+
+    def save_partial(step):
+        tmp = part + ".tmp"
+        torch.save({"model": model.state_dict(), "opt": opt.state_dict(), "sched": sched.state_dict(), "step": step,
+                    "log": log, "args": vars(args), "rng": torch.get_rng_state(),
+                    "cuda_rng": torch.cuda.get_rng_state()}, tmp)
+        os.replace(tmp, part)
+
     model.train()
-    for step, (x, _, c) in enumerate(prefetch(tr, args.B, args.steps, np.random.default_rng(0))):
+    batches = prefetch(tr, args.B, args.steps - start, np.random.default_rng([args.seed, start]))
+    for step, (x, _, c) in enumerate(batches, start):
         x = x.cuda(non_blocking=True)
         c = c.cuda(non_blocking=True) if Cm else None
         ft = unz(x[:, fin])
@@ -242,9 +275,12 @@ def main():
             print(json.dumps(r), flush=True)
             if not np.isfinite(loss.item()):
                 raise SystemExit("non-finite loss")
+        if (step + 1) % args.save_every == 0 and step + 1 < args.steps:
+            save_partial(step + 1)
     if not args.smoke:
-        os.makedirs(CKPT, exist_ok=True)
         torch.save({"model": model.state_dict(), "args": vars(args)}, os.path.join(CKPT, f"ae_{args.name}.pt"))
+    if os.path.exists(part):
+        os.remove(part)
 
     model.eval()
     res = {"args": vars(args), "train_log": log, "sets": {}}
