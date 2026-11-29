@@ -11,7 +11,9 @@ that produced it, so the code is held to the same standard as the write-up.
 ```
 gister/            the library: everything reusable, no command-line parsing, no file writes outside paths.py
   paths.py         the one place that knows where data, checkpoints, results and logs live
-  target.py        facts about the target model (cached layers, chunk length, how it is loaded)
+  target.py        facts about the target model (id, cached layers, chunk length), constants only
+  target_model.py  loading the target and its tokenizer
+  prompts.py       train, dev and eval prompt sets
   config.py        dataclass configs, command-line parsing, run names, git state
   data/            cached states, normalization, drafting rounds, encoded latents
   head.py          the frozen LM head
@@ -83,6 +85,15 @@ one function.
   `*_matches_legacy` tests compare with tolerance 0).
 - Tests run on CPU in seconds with a synthetic cache (`tests/conftest.py`). A test that needs the GPU or real
   data is a script in `scripts/`, not a unit test.
+
+## Imports
+
+- Imports go at the top of the module, as PEP 8 asks. No imports inside functions.
+- A module that most of the code needs (constants, the data layer, the models) imports only torch, numpy,
+  einops and other light libraries. Heavy libraries that only some scripts need (`transformers`, `datasets`)
+  live in their own modules (`target_model.py`, `prompts.py`), and only the scripts that use them import those.
+  `tests/test_imports.py` checks that the core modules load without `transformers` or `datasets`.
+- Import names from the module that defines them, not through a re-export in another module.
 
 ## Style
 

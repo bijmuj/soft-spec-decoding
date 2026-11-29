@@ -26,10 +26,11 @@ from einops import einsum, rearrange
 from torch import Tensor
 
 from gister.config import git_state, option, parse_config, run_name
+from gister.data.tokens import load_token_items
 from gister.nn import warmup_cosine
 from gister.paths import RESULTS, ensure_output_dirs
-from gister.prompts import load_token_items
-from gister.target import CHUNK_LEN, load_target, load_tokenizer
+from gister.target import CHUNK_LEN
+from gister.target_model import load_target, load_tokenizer
 
 DEV_SETS = ("math", "code", "chat")
 PROBE_BATCH_EVAL = 512

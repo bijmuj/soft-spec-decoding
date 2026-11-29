@@ -1,6 +1,11 @@
 """The data layer must read exactly what the legacy scripts read: same rows, same normalization, same rounds."""
 
+import ae_gate
 import numpy as np
+import plan_bigpred
+import plan_full
+import plan_gist
+import stage2
 import torch
 
 from gister.data import (
@@ -17,8 +22,6 @@ from gister.target import CHUNK_LEN
 
 
 def legacy_stats(cache):
-    import plan_gist
-
     return plan_gist.load_stats(str(cache))
 
 
@@ -33,8 +36,6 @@ def test_layer_stats_match(tiny_cache):
 
 
 def test_chunk_states_match(tiny_cache):
-    import ae_gate
-
     legacy = ae_gate.Data(str(tiny_cache), "train", [18, 24, 30, 36], CHUNK_LEN, legacy_stats(tiny_cache))
     cache = StateCache(tiny_cache, "train")
     assert np.array_equal(cache.chunk_starts(), legacy.starts)
@@ -43,9 +44,6 @@ def test_chunk_states_match(tiny_cache):
 
 
 def test_context_states_match(tiny_cache):
-    import ae_gate
-    import plan_bigpred
-
     legacy = ae_gate.Data(str(tiny_cache), "train", [18, 24, 30, 36], CHUNK_LEN, legacy_stats(tiny_cache))
     cache = StateCache(tiny_cache, "train")
     starts = np.random.default_rng(2).choice(legacy.starts, 40)
@@ -55,9 +53,6 @@ def test_context_states_match(tiny_cache):
 
 
 def test_multi_cache_matches_legacy(tiny_cache):
-    import ae_gate
-    import stage2
-
     stats = legacy_stats(tiny_cache)
     legacy = stage2.MultiData(
         [ae_gate.Data(str(tiny_cache), split, [18, 24, 30, 36], CHUNK_LEN, stats) for split in ("train", "dev_math")]
@@ -74,10 +69,6 @@ def test_multi_cache_matches_legacy(tiny_cache):
 
 
 def test_rounds_match(tiny_cache):
-    import ae_gate
-    import plan_full
-    import plan_gist
-
     cache = StateCache(tiny_cache, "dev_math")
     rows = np.arange(len(cache))
     assert np.array_equal(span_in_one_answer(cache.answer_id, rows, 16), plan_gist.round_ok(cache.answer_id, rows, 16))
@@ -102,8 +93,6 @@ def test_chunk_pairs_definition(tiny_cache):
 
 
 def test_latent_store_matches_legacy():
-    import stage2
-
     rng = np.random.default_rng(3)
     arrays = [rng.normal(size=(n, 2, 3)).astype(np.float16) for n in (5, 9)]
     index = rng.integers(0, 14, size=(4, 3))

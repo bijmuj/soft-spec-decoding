@@ -13,6 +13,7 @@ from gister.data.cache import MultiStateCache, StateCache
 from gister.data.latents import LatentStore
 from gister.data.rounds import chunk_pairs, nonoverlapping, span_in_one_answer, span_labels
 from gister.data.stats import LayerStats, load_layer_stats
+from gister.data.tokens import load_token_items
 
 __all__ = [
     "LatentStore",
@@ -21,6 +22,7 @@ __all__ = [
     "StateCache",
     "chunk_pairs",
     "load_layer_stats",
+    "load_token_items",
     "nonoverlapping",
     "span_in_one_answer",
     "span_labels",

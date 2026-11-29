@@ -1,7 +1,11 @@
 """Each model must compute the same function as its legacy class once the legacy weights are renamed, and (where
 construction order was kept) draw the same initial weights from the same seed."""
 
+import ae_gate
+import plan_full
+import plan_gist
 import pytest
+import stage2
 import torch
 
 from gister.checkpoints import load_weights, rename_legacy_keys
@@ -26,8 +30,6 @@ def ported(legacy_module, new_module):
 
 @pytest.mark.parametrize("head_feature", [False, True])
 def test_chunk_autoencoder(head_feature):
-    import ae_gate
-
     torch.manual_seed(0)
     legacy = ae_gate.AE(D, 4, 8, 128, d=WIDTH, depth=2, headfeat=head_feature)
     torch.manual_seed(0)
@@ -43,8 +45,6 @@ def test_chunk_autoencoder(head_feature):
 
 @pytest.mark.parametrize("history", [1, 2])
 def test_next_chunk_predictor_plain(history):
-    import stage2
-
     torch.manual_seed(0)
     legacy = stage2.Search(4, 16, WIDTH, 2, history, raw=32, D=D)
     torch.manual_seed(0)
@@ -56,8 +56,6 @@ def test_next_chunk_predictor_plain(history):
 
 
 def test_next_chunk_predictor_direct():
-    import stage2
-
     legacy = stage2.Search(4, 16, WIDTH, 2, 1, raw=32, D=D, out_dim=D)
     legacy.nq = 8
     legacy.pos = torch.nn.Parameter(torch.randn(4 + 8, WIDTH) * 0.02)
@@ -68,8 +66,6 @@ def test_next_chunk_predictor_direct():
 
 
 def test_next_chunk_predictor_context_as_keys_and_values():
-    import stage2
-
     context_rows = 2 * 6
     legacy = stage2.Search(4, 16, WIDTH, 2, 1, raw=32, D=D, kvc=context_rows)
     del legacy.body
@@ -84,8 +80,6 @@ def test_next_chunk_predictor_context_as_keys_and_values():
 
 
 def test_gist_encoder():
-    import plan_gist
-
     torch.manual_seed(0)
     legacy = plan_gist.PlanEnc(4, D, 6, d=WIDTH, depth=2)
     torch.manual_seed(0)
@@ -98,8 +92,6 @@ def test_gist_encoder():
 
 @pytest.mark.parametrize(("context_positions", "masked"), [(0, False), (5, False), (0, True)])
 def test_span_decoder(context_positions, masked):
-    import plan_full
-
     torch.manual_seed(0)
     legacy = plan_full.SpanDec(4, 6, D, d=WIDTH, depth=2, C=context_positions, mdm=masked)
     torch.manual_seed(0)
@@ -115,8 +107,6 @@ def test_span_decoder(context_positions, masked):
 
 
 def test_gist_denoiser():
-    import plan_full
-
     torch.manual_seed(0)
     legacy = plan_full.GistFlow(4, 6, D, 5, d=WIDTH, depth=2)
     torch.manual_seed(0)

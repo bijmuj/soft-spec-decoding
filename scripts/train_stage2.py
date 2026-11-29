@@ -24,6 +24,7 @@ import time
 from dataclasses import dataclass
 from typing import Literal
 
+import bitsandbytes
 import numpy as np
 import torch
 import torch.nn.functional as F
@@ -213,9 +214,7 @@ def build_predictor(config: Stage2Config, stage1: FrozenStage1, state_dim: int) 
 
 def make_optimizer(config: Stage2Config, params) -> torch.optim.Optimizer:
     if config.optimizer == "adam8":
-        import bitsandbytes as bnb
-
-        return bnb.optim.AdamW8bit(params, lr=config.lr, weight_decay=0.01)
+        return bitsandbytes.optim.AdamW8bit(params, lr=config.lr, weight_decay=0.01)
     if config.optimizer == "adafactor":
         return torch.optim.Adafactor(params, lr=config.lr, weight_decay=0.01)
     return torch.optim.AdamW(params, lr=config.lr, weight_decay=0.01)
