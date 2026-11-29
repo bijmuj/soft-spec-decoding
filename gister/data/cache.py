@@ -19,8 +19,9 @@ class StateCache:
     `stats_dir` (the dev cache by default, so train and dev states share one normalization).
     """
 
-    def __init__(self, cache_dir: Path, split: str, layers: tuple[int, ...] = CACHED_LAYERS,
-                 stats_dir: Path | None = None):
+    def __init__(
+        self, cache_dir: Path, split: str, layers: tuple[int, ...] = CACHED_LAYERS, stats_dir: Path | None = None
+    ):
         cache_dir = Path(cache_dir)
         meta = np.load(cache_dir / f"{split}_meta.npz")
         self.answer_id: Int[np.ndarray, " rows"] = meta["seq"]
@@ -54,8 +55,9 @@ class StateCache:
         per_layer = torch.stack([self.read(rows, layer) for layer in self.layers])
         return rearrange(per_layer, "layer batch pos dim -> batch (layer pos) dim")
 
-    def context(self, starts: np.ndarray, positions: int, layers: tuple[int, ...]
-                ) -> tuple[Float[Tensor, "batch layer_pos dim"], Bool[Tensor, "batch layer_pos"]]:
+    def context(
+        self, starts: np.ndarray, positions: int, layers: tuple[int, ...]
+    ) -> tuple[Float[Tensor, "batch layer_pos dim"], Bool[Tensor, "batch layer_pos"]]:
         """States at rows s-positions .. s-1 for `layers`, layer-major, zeroed where the row is outside s's answer.
         Also returns the in-answer mask, repeated per layer."""
         starts = np.asarray(starts)
@@ -77,14 +79,18 @@ class MultiStateCache:
         self.stats = parts[0].stats
         self.row_offset = np.cumsum([0] + [len(part) for part in parts])
         answer_offset = np.cumsum([0] + [int(part.answer_id.max()) + 1 for part in parts])
-        self.answer_id = np.concatenate([part.answer_id + off for part, off in zip(parts, answer_offset[:-1])])
+        self.answer_id = np.concatenate(
+            [part.answer_id + off for part, off in zip(parts, answer_offset[:-1], strict=True)]
+        )
         self.top1 = np.concatenate([part.top1 for part in parts])
 
     def __len__(self) -> int:
         return int(self.row_offset[-1])
 
     def chunk_starts(self, length: int = CHUNK_LEN) -> np.ndarray:
-        return np.concatenate([part.chunk_starts(length) + off for part, off in zip(self.parts, self.row_offset[:-1])])
+        return np.concatenate(
+            [part.chunk_starts(length) + off for part, off in zip(self.parts, self.row_offset[:-1], strict=True)]
+        )
 
     def _gather(self, starts: np.ndarray, read) -> tuple[Tensor, ...]:
         """Run `read(part, local_starts)` on each part that owns some of `starts` and scatter the results back."""
@@ -97,7 +103,7 @@ class MultiStateCache:
             values = read(part, starts[mine] - self.row_offset[index])
             if outputs is None:
                 outputs = tuple(torch.zeros((len(starts), *value.shape[1:]), dtype=value.dtype) for value in values)
-            for out, value in zip(outputs, values):
+            for out, value in zip(outputs, values, strict=True):
                 out[torch.from_numpy(mine)] = value
         return outputs
 

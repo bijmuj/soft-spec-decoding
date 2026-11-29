@@ -52,6 +52,7 @@ BEST_OF_BATCH = 32
 class Stage2Config:
     """Stage 2: predict the next chunk's stage-1 latent (or its head inputs) from the current chunk."""
 
+    name: str = option("", "run name (default: the prefix plus the flags that differ from the defaults)")
     stage1: str = option("z2048_full", "stage-1 autoencoder, ckpt/ae_<name>.pt")
     mode: Literal["det", "flow"] = option("det", "det: regress the next latent; flow: rectified flow to it")
     direct: bool = option(False, "no latent: predict the next 8 normalized head inputs (token loss only)")

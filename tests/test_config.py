@@ -31,3 +31,13 @@ def test_long_run_names_end_in_a_hash():
     name = run_name("stage2", ExampleConfig(caches="x" * 300))
     assert len(name) <= 120
     assert name != run_name("stage2", ExampleConfig(caches="x" * 299 + "y"))
+
+
+def test_explicit_name_wins():
+    @dataclass(frozen=True)
+    class Named:
+        name: str = option("", "run name")
+        width: int = option(512, "model width")
+
+    assert run_name("stage2", Named(name="baseline", width=768)) == "baseline"
+    assert run_name("stage2", Named(width=768)) == "stage2_width-768"

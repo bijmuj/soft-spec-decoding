@@ -39,6 +39,7 @@ PROBE_BATCH_EVAL = 512
 class SweepConfig:
     """Nonlinear next-8 probes on every second target layer."""
 
+    name: str = option("", "run name (default: the prefix plus the flags that differ from the defaults)")
     train_answers: int = option(400, "training answers sampled from q3_train")
     stride: int = option(4, "use every stride-th answer position")
     steps: int = option(1500, "probe training steps per layer")

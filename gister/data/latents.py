@@ -43,9 +43,15 @@ def latent_path(stage1_name: str, split: str, cache_name: str | None) -> Path:
     return LATENTS / f"{stage1_name}_{split}{suffix}.npy"
 
 
-def load_or_encode(path: Path, rows: int, item_shape: tuple[int, ...], starts: np.ndarray,
-                   encode_batch: Callable[[np.ndarray], Tensor], batch_size: int = 512,
-                   in_memory: bool = False) -> np.ndarray:
+def load_or_encode(
+    path: Path,
+    rows: int,
+    item_shape: tuple[int, ...],
+    starts: np.ndarray,
+    encode_batch: Callable[[np.ndarray], Tensor],
+    batch_size: int = 512,
+    in_memory: bool = False,
+) -> np.ndarray:
     """Memory-map the latents at `path`, encoding every chunk start first if the file does not exist.
     Rows that are not chunk starts stay zero. `in_memory` (smoke runs) encodes into RAM and writes nothing."""
     path = Path(path)
@@ -63,7 +69,7 @@ def load_or_encode(path: Path, rows: int, item_shape: tuple[int, ...], starts: n
         latents = np.lib.format.open_memmap(str(path) + ".tmp", "w+", np.float16, shape)
     with torch.no_grad():
         for i in range(0, len(starts), batch_size):
-            batch = starts[i:i + batch_size]
+            batch = starts[i : i + batch_size]
             latents[batch] = encode_batch(batch).half().cpu().numpy()
     if in_memory:
         return latents

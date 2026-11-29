@@ -53,7 +53,11 @@ def changed_fields(config: Any) -> dict[str, Any]:
 
 
 def run_name(prefix: str, config: Any, skip: tuple[str, ...] = ()) -> str:
-    """prefix + the non-default fields, e.g. stage2_direct_steps-10000_seed-1. Long names end in a short hash."""
+    """The config's `name` field if set, else prefix + the non-default fields, e.g. stage2_direct_steps-10000_seed-1.
+    Long names end in a short hash."""
+    if getattr(config, "name", ""):
+        return config.name
+    skip = (*skip, "name")
     parts = [prefix]
     for name, value in changed_fields(config).items():
         if name in skip:

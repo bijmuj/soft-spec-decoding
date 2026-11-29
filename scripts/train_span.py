@@ -16,6 +16,7 @@ Stages (--stage):
           context positions. --end_to_end also trains a det predictor through the token loss (plus
           --gist_loss_weight x MSE to the true gist). --oracle_mix: fraction of rounds that keep the noisy true
           gist. With a c = 0 autoencoder and no --predictor this is the matched control.
+    eval  Score --model (any stage, legacy or new) on dev without training.
     tta   Online adaptation on dev, in the spirit of Test-Time Speculation (arXiv 2605.09329). Answers are taken
           in order, the model is reset at each answer, and before round s it takes one Adam step on the previous
           round's span, with labels only at rows the target has already produced. Scored per --tta_lrs (0 first).
@@ -68,7 +69,8 @@ NLL_ROWS_PER_CHUNK = 2048
 class SpanConfig:
     """Long-span gist drafter (stages ae, flow, ft, tta)."""
 
-    stage: Literal["ae", "flow", "ft", "tta"] = option("ae", "which stage to run")
+    name: str = option("", "run name (default: the prefix plus the flags that differ from the defaults)")
+    stage: Literal["ae", "flow", "ft", "tta", "eval"] = option("ae", "which stage to run (eval: score --model only)")
     blocks: int = option(32, "gist blocks of 8 tokens (32 = a 256-token span)")
     channels: int = option(16, "numbers per gist block; 0 = control with no gist")
     sigma: float = option(0.25, "gist channel noise std during training")
@@ -132,7 +134,9 @@ def saved_config(checkpoint: dict[str, Any]) -> dict[str, Any]:
     if not is_legacy(checkpoint):
         return checkpoint["config"]
     legacy = checkpoint["args"]
-    return {new: legacy[old] for new, old in LEGACY_ARG_NAMES.items() if old in legacy}
+    config = {new: legacy[old] for new, old in LEGACY_ARG_NAMES.items() if old in legacy}
+    config["decoder"] = {"par": "parallel", "mdm": "masked"}[legacy.get("dec", "par")]
+    return config
 
 
 def saved_module(checkpoint: dict[str, Any], name: str) -> dict[str, Tensor] | None:
@@ -363,7 +367,7 @@ def build(config: SpanConfig, head: LMHead, device: str) -> tuple[SpanConfig, Sp
                 "autoencoder",
             ),
         )
-    if config.stage == "tta":
+    if config.stage in ("tta", "eval"):
         stage_checkpoint = load_checkpoint(config.model)
         config = inherit(
             config,
@@ -381,7 +385,8 @@ def build(config: SpanConfig, head: LMHead, device: str) -> tuple[SpanConfig, Sp
                 "flow_time_shift",
                 "flow_steps",
                 "decoder_context",
-            ),
+            )
+            + (("decoder",) if config.stage == "eval" else ()),
         )
     if config.stage in ("flow", "ft"):
         stage_checkpoint = load_checkpoint(config.autoencoder)
@@ -434,7 +439,7 @@ def build(config: SpanConfig, head: LMHead, device: str) -> tuple[SpanConfig, Sp
             if not config.end_to_end:
                 predictor.eval().requires_grad_(False)
         trainable = [decoder] + ([predictor] if config.end_to_end and predictor is not None else [])
-    elif saved_module(stage_checkpoint, "predictor") is not None:  # tta
+    elif saved_module(stage_checkpoint, "predictor") is not None:  # tta and eval
         predictor = new_predictor()
         load_weights(predictor, saved_module(stage_checkpoint, "predictor"), legacy)
     return config, SpanDrafter(config, head, encoder, decoder, predictor, device), trainable
@@ -685,13 +690,13 @@ def main(config: SpanConfig) -> None:
     if config.smoke:
         config = dataclasses.replace(config, steps=20, batch=16, micro_batch=8, dev_every=10)
     assert config.batch % config.micro_batch == 0, "--batch must be a multiple of --micro_batch"
-    assert config.decoder == "parallel" or config.stage == "ae", "the masked decoder is implemented for the ae stage"
+    assert config.decoder == "parallel" or config.stage in ("ae", "eval"), "the masked decoder needs --stage ae"
     device = "cuda"
     ensure_output_dirs()
     torch.manual_seed(config.seed)
     head = LMHead.load(DATA / config.dev_cache, device)
     config, drafter, trainable = build(config, head, device)
-    name = run_name(f"span-{config.stage}", config)
+    name = run_name(f"span-{config.stage}", config, skip=("stage",))
     bits = gist_bits(config.blocks, config.channels, config.sigma)
     print(
         f"=== {name}: span {config.span} tokens, gist {config.blocks} x {config.channels} ({bits:.0f} bits), "
@@ -707,6 +712,8 @@ def main(config: SpanConfig) -> None:
     results: dict[str, Any] = {"name": name, "config": dataclasses.asdict(config), "git": git}
     if config.stage == "tta":
         results["dev"], arrays = adapt_online(config, drafter, data)
+    elif config.stage == "eval":
+        results["dev"], arrays = evaluate(config, drafter, data)
     else:
         results["train_log"] = train(config, drafter, data, trainable)
         save_checkpoint(

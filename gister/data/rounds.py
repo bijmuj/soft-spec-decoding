@@ -22,7 +22,7 @@ def span_in_one_answer(answer_id: np.ndarray, starts: np.ndarray, length: int) -
 
 def nonoverlapping(starts: np.ndarray, spacing: int) -> Int[np.ndarray, " rounds"]:
     """Greedy pass in row order that keeps a start only if it is at least `spacing` rows after the last one kept."""
-    kept, last = [], -(10 ** 9)
+    kept, last = [], -(10**9)
     for start in starts:
         if start >= last + spacing:
             kept.append(start)
@@ -36,12 +36,15 @@ def chunk_pairs(answer_id: np.ndarray, chunk_starts: np.ndarray, length: int = C
     valid = np.zeros(total, bool)
     valid[chunk_starts] = True
     pair = np.zeros(total, bool)
-    pair[:total - length] = valid[:total - length] & valid[length:] & (answer_id[:total - length] == answer_id[length:])
+    pair[: total - length] = (
+        valid[: total - length] & valid[length:] & (answer_id[: total - length] == answer_id[length:])
+    )
     return np.nonzero(pair)[0]
 
 
-def span_labels(answer_id: np.ndarray, top1: np.ndarray, starts: np.ndarray, length: int,
-                offset: int = CHUNK_LEN) -> tuple[Int[Tensor, "batch span"], Bool[Tensor, "batch span"]]:
+def span_labels(
+    answer_id: np.ndarray, top1: np.ndarray, starts: np.ndarray, length: int, offset: int = CHUNK_LEN
+) -> tuple[Int[Tensor, "batch span"], Bool[Tensor, "batch span"]]:
     """The target's top-1 tokens at rows s+offset .. s+offset+length-1 and whether each row is inside s's answer.
     Labels outside the answer are clipped reads and must be masked by the caller."""
     total = len(answer_id)
