@@ -23,6 +23,8 @@ def main():
     ap.add_argument("--project", default="soft-spec-decoding")
     ap.add_argument("--notes", default="")
     ap.add_argument("--idle_min", type=float, default=30)
+    ap.add_argument("--start", default="", help="ignore log lines until one contains this text")
+    ap.add_argument("--stop", default="done", help="stop at a '=== ' line containing this text")
     args = ap.parse_args()
     while not os.path.exists(args.log):
         time.sleep(10)
@@ -42,6 +44,10 @@ def main():
             continue
         last = time.time()
         s = line.strip()
+        if args.start:
+            if args.start in s:
+                args.start = ""
+            continue
         try:
             if s.startswith("{") and '"step"' in s:
                 r = json.loads(s)
@@ -56,7 +62,7 @@ def main():
                 for k, v in r.items():
                     if isinstance(v, (int, float)):
                         run.summary[f"{name}/{k}"] = v
-            if s.startswith("=== ") and "done" in s:
+            if s.startswith("=== ") and "done" in s and args.stop in s:
                 break
         except (ValueError, KeyError):
             pass

@@ -109,10 +109,31 @@ class ZStore:
         return torch.from_numpy(out.reshape(idx.shape + self.tail))
 
 
-class Search(nn.Module):
-    def __init__(self, nq, zq, d=512, depth=6, H=1, raw=0, D=4096, out_dim=None):
+class KVLayer(nn.Module):
+    """Pre-norm block whose attention keys and values also include fixed context tokens (as DFlash feeds target
+    features into every drafter layer). The context tokens are not updated, so the cost grows only linearly in them."""
+    def __init__(self, d, nh=8):
         super().__init__()
-        self.nq = nq
+        self.n1, self.nc, self.n2 = nn.LayerNorm(d), nn.LayerNorm(d), nn.LayerNorm(d)
+        self.attn = nn.MultiheadAttention(d, nh, batch_first=True)
+        self.mlp = nn.Sequential(nn.Linear(d, 4 * d), nn.GELU(), nn.Linear(4 * d, d))
+
+    def forward(self, h, c, cpad):              # h (B, N, d), c (B, Nc, d), cpad (B, Nc) True = padding
+        x = self.n1(h)
+        kv = torch.cat([self.nc(c), x], 1)
+        pad = torch.cat([cpad, torch.zeros(x.shape[:2], dtype=torch.bool, device=x.device)], 1)
+        h = h + self.attn(x, kv, kv, key_padding_mask=pad, need_weights=False)[0]
+        return h + self.mlp(self.n2(h))
+
+
+class Search(nn.Module):
+    def __init__(self, nq, zq, d=512, depth=6, H=1, raw=0, D=4096, out_dim=None, kvc=0):
+        super().__init__()
+        self.nq, self.kvc = nq, kvc
+        if kvc:                                 # --ctx_mode kv: context rows enter as keys and values in every layer
+            self.kin = nn.Sequential(nn.LayerNorm(D), nn.Linear(D, d))
+            self.kpos = nn.Parameter(torch.randn(kvc, d) * 0.02)
+            self.kvl = nn.ModuleList([KVLayer(d) for _ in range(depth)])
         self.cin, self.xin = nn.Linear(zq, d), nn.Linear(zq, d)
         self.pos = nn.Parameter(torch.randn((H + 1) * nq, d) * 0.02)
         self.temb = nn.Sequential(nn.Linear(64, d), nn.SiLU(), nn.Linear(d, d))
@@ -126,11 +147,26 @@ class Search(nn.Module):
         f = torch.exp(torch.linspace(0, np.log(1000), 32, device=t.device))
         te = torch.cat([torch.sin(t[:, None] * f), torch.cos(t[:, None] * f)], -1)
         h = torch.cat([self.cin(zc), self.xin(xt) + self.temb(te)[:, None]], 1) + self.pos
+        cx = None
+        if raw is not None and self.kvc:        # the last kvc raw rows are context, read as keys and values only
+            cx, raw = raw[:, -self.kvc:], raw[:, :-self.kvc]
         if raw is not None:
             h = torch.cat([self.rin(raw) + self.rpos, h], 1)
         if extra is not None:                   # gist tokens (B, G, d), e.g. from GistEnc
             h = torch.cat([extra, h], 1)
-        return self.out(self.body(h)[:, -self.nq:])
+        if self.kvc:
+            cpad = cx.abs().sum(-1) == 0        # rows outside the answer are all zero
+            c = self.kin(cx) + self.kpos
+            gc = getattr(self, "gc", False) and self.training
+            for lyr in self.kvl:
+                h = torch.utils.checkpoint.checkpoint(lyr, h, c, cpad, use_reentrant=False) if gc else lyr(h, c, cpad)
+            return self.out(h[:, -self.nq:])
+        if getattr(self, "gc", False) and self.training:     # activation checkpointing, one layer at a time
+            for lyr in self.body.layers:
+                h = torch.utils.checkpoint.checkpoint(lyr, h, use_reentrant=False)
+        else:
+            h = self.body(h)
+        return self.out(h[:, -self.nq:])
 
 
 class GistEnc(nn.Module):
@@ -176,6 +212,9 @@ def main():
     ap.add_argument("--ctx_pos", type=int, default=0,
                     help="also feed raw states of this many positions before the chunk (zeros where outside the answer)")
     ap.add_argument("--ctx_layers", default="30,36", help="cached layers used for the --ctx_pos context rows")
+    ap.add_argument("--seed", type=int, default=0, help="seeds network init and batch order (0 = old behaviour)")
+    ap.add_argument("--ctx_mode", default="tok", choices=["tok", "kv"],
+                    help="tok: context rows are tokens of the search body; kv: keys and values only (DFlash-style)")
     ap.add_argument("--train_cache", default="", help="train split from data/<this> (e.g. cache_pb); dev stays on the stage-1 cache")
     ap.add_argument("--init", default="", help="start from ckpt/<this>.pt (same architecture)")
     ap.add_argument("--t_shift", type=float, default=1.0,
@@ -183,6 +222,11 @@ def main():
     ap.add_argument("--bestk", default="", help="flow eval: comma list of K; report best-of-K sampled drafts")
     ap.add_argument("--eval_only", action="store_true", help="no training; evaluate --init")
     ap.add_argument("--smoke", action="store_true")
+    ap.add_argument("--opt", default="adamw", choices=["adamw", "adam8", "adafactor"],
+                    help="adam8 = bitsandbytes 8-bit AdamW, adafactor = torch Adafactor (memory for >500M on 12 GB)")
+    ap.add_argument("--bf16w", action="store_true", help="keep the search network's weights in bf16")
+    ap.add_argument("--gc", action="store_true", help="activation checkpointing in the search body")
+    ap.add_argument("--max_steps_run", type=int, default=0, help="memory probe: stop after this many steps, no save or eval")
     ap.add_argument("--far", type=int, default=0, help="oracle gist over this many future tokens after the drafted chunk")
     ap.add_argument("--far_zero", action="store_true", help="control: same network, gist input zeroed")
     ap.add_argument("--gist_q", type=int, default=8)
@@ -305,11 +349,16 @@ def main():
     sub = tr_mu[np.random.default_rng(1).choice(tr_pairs, min(50000, len(tr_pairs)), replace=False)].float()
     zm, zs = sub.mean(0).to(dev), sub.std(0).clamp_min(1e-4).to(dev)
 
-    nraw = (R * k + len(args.ctx_layers.split(",")) * args.ctx_pos) if args.raw else 0
+    nkv = len(args.ctx_layers.split(",")) * args.ctx_pos if (args.raw and args.ctx_mode == "kv") else 0
+    nraw = (R * k + len(args.ctx_layers.split(",")) * args.ctx_pos - nkv) if args.raw else 0
     nq_out = k if args.direct else nq           # direct: one output query per drafted position
     assert not (args.direct and args.mode != "det"), "--direct is a deterministic ablation"
+    if args.seed:
+        torch.manual_seed(args.seed)
     net = Search(nq, ae.zq, args.d, args.depth, args.hist, nraw, W.shape[1],
-                 out_dim=W.shape[1] if args.direct else None).to(dev)
+                 out_dim=W.shape[1] if args.direct else None, kvc=nkv).to(dev)
+    if nkv:
+        del net.body                            # the kv layers replace the plain body
     if args.direct:                             # output queries: k positions instead of nq latent tokens
         net.nq = k
         net.pos = nn.Parameter(torch.randn(args.hist * nq + k, args.d, device=dev) * 0.02)
@@ -388,8 +437,17 @@ def main():
         z = (Z[sp][np.clip(idx, 0, None)].float().to(dev) - zm) / zs
         z = z * torch.from_numpy(ok).to(dev)[:, :, None, None]
         return z.flatten(1, 2)
+    net.gc = args.gc
+    if args.bf16w:
+        net = net.to(torch.bfloat16)
     params = list(net.parameters()) + (list(genc.parameters()) if genc is not None else [])
-    opt = torch.optim.AdamW(params, lr=args.lr, weight_decay=0.01)
+    if args.opt == "adam8":
+        import bitsandbytes as bnb
+        opt = bnb.optim.AdamW8bit(params, lr=args.lr, weight_decay=0.01)
+    elif args.opt == "adafactor":
+        opt = torch.optim.Adafactor(params, lr=args.lr, weight_decay=0.01)
+    else:
+        opt = torch.optim.AdamW(params, lr=args.lr, weight_decay=0.01)
     sched = torch.optim.lr_scheduler.LambdaLR(
         opt, lambda s: min(1, (s + 1) / 500) * max(0.1, 0.5 * (1 + np.cos(np.pi * min(1, s / max(1, args.steps))))))
     print(f"search params {sum(p.numel() for p in net.parameters()) / 1e6:.1f}M"
@@ -415,7 +473,7 @@ def main():
             x = x + net(zc_n, x, t, raw, extra) * (grid[i + 1] - grid[i])
         return x
 
-    rng = np.random.default_rng(0)
+    rng = np.random.default_rng(args.seed)
     log = []
     net.train()
     for step in range(args.steps):
@@ -453,7 +511,12 @@ def main():
             print(json.dumps(r), flush=True)
             if not np.isfinite(loss.item()):
                 raise SystemExit("non-finite loss")
-    tag = f"{'eval_' if args.eval_only else ''}{args.ae}_{args.mode}{'_direct' if args.direct else ''}{'_raw' if args.raw else ''}{f'_ctx{args.ctx_pos}' if args.ctx_pos else ''}{f'_{args.train_cache.replace(",", "+")}' if args.train_cache else ''}{f'_lat{args.lat_w:g}' if args.lat_w != 1 else ''}{f'_h{args.hist}' if args.hist > 1 else ''}{f'_d{args.d}x{args.depth}' if (args.d, args.depth) != (512, 6) else ''}{f'_s{args.steps}' if args.steps != 6000 else ''}{f'_nfe{args.nfe}' if args.mode == 'flow' and args.nfe != 8 else ''}{f'_far{args.far}g{args.gist_q}x{args.gist_dim}' if args.far else ''}{f'_gist-{args.gist_npy}-{args.gist_kind}' if args.gist_npy else ''}{'zero' if args.far_zero else ''}{'_smoke' if args.smoke else ''}"
+        if args.max_steps_run and step + 1 >= args.max_steps_run:
+            print(f"probe ok: {step + 1} steps, peak {torch.cuda.max_memory_allocated() / 2 ** 30:.2f} GiB allocated, "
+                  f"{torch.cuda.max_memory_reserved() / 2 ** 30:.2f} GiB reserved, "
+                  f"{(time.time() - t0) / (step + 1):.2f} s/step", flush=True)
+            raise SystemExit(0)
+    tag = f"{'eval_' if args.eval_only else ''}{args.ae}_{args.mode}{'_direct' if args.direct else ''}{'_raw' if args.raw else ''}{f'_ctx{args.ctx_pos}' if args.ctx_pos else ''}{'kv' if args.ctx_pos and args.ctx_mode == 'kv' else ''}{f'_cl{args.ctx_layers.replace(",", "-")}' if args.ctx_pos and args.ctx_layers != '30,36' else ''}{f'_{args.train_cache.replace(",", "+")}' if args.train_cache else ''}{f'_lat{args.lat_w:g}' if args.lat_w != 1 else ''}{f'_h{args.hist}' if args.hist > 1 else ''}{f'_d{args.d}x{args.depth}' if (args.d, args.depth) != (512, 6) else ''}{f'_s{args.steps}' if args.steps != 6000 else ''}{f'_nfe{args.nfe}' if args.mode == 'flow' and args.nfe != 8 else ''}{f'_far{args.far}g{args.gist_q}x{args.gist_dim}' if args.far else ''}{f'_gist-{args.gist_npy}-{args.gist_kind}' if args.gist_npy else ''}{'zero' if args.far_zero else ''}{f'_seed{args.seed}' if args.seed else ''}{'_smoke' if args.smoke else ''}"
     if not args.smoke and not args.eval_only:
         torch.save({"model": net.state_dict(), "args": vars(args), "zm": zm.cpu(), "zs": zs.cpu(),
                     "gist": genc.state_dict() if genc is not None else None},
