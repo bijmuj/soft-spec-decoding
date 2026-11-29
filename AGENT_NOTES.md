@@ -1,5 +1,7 @@
 # Agent notes: where the project is and what to do next
 
+Scripts named in this file (`stage2.py`, `plan_full.py`, ...) are now in `legacy/`. New runs use the `gister` package and `scripts/` (see README.md, Code layout).
+
 Last updated 2026-11-25. Read this first, then TWO_GPU_PLAN.md (what each GPU is doing next). RESULTS.md has every number.
 
 

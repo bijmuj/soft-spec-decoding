@@ -9,7 +9,7 @@ import os
 
 from huggingface_hub import HfApi
 
-from common import CKPT, RES
+from common import CKPT, HERE, RES
 
 CARD = """---
 license: apache-2.0
@@ -63,7 +63,7 @@ def main():
         raise SystemExit("no results to upload")
     api = HfApi()
     api.create_repo(args.repo, repo_type="model", exist_ok=True, private=False)
-    stage = os.path.join(os.path.dirname(os.path.abspath(__file__)), "hf_stage")
+    stage = os.path.join(HERE, "hf_stage")
     os.makedirs(stage, exist_ok=True)
     card = os.path.join(stage, "MODEL_README.md")
     open(card, "w", encoding="utf-8").write(CARD.replace("{rows}", "\n".join(rows)))

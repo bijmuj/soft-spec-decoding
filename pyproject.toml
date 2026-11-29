@@ -1,0 +1,55 @@
+[build-system]
+requires = ["setuptools>=69"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "gister"
+version = "0.1.0"
+description = "A speculative-decoding drafter for Qwen3-8B that reads the target's hidden states"
+requires-python = ">=3.12"
+dependencies = [
+    "torch>=2.11",
+    "numpy>=2.0",
+    "einops>=0.8",
+    "jaxtyping>=0.3",
+    "transformers>=5.0",
+    "bitsandbytes>=0.50",
+    "accelerate>=1.0",
+    "datasets>=5.0",
+    "safetensors>=0.8",
+    "huggingface_hub>=2.0",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=9", "ruff>=0.17"]
+
+[tool.setuptools.packages.find]
+include = ["gister*"]
+
+[tool.ruff]
+line-length = 120
+target-version = "py312"
+extend-exclude = ["legacy", "site", "deck", "tools", "results", "tokens"]
+
+[tool.ruff.lint]
+# pycodestyle, pyflakes, import order, bugbear, pyupgrade, naming, simplify, numpy, pytest style
+select = ["E", "W", "F", "I", "B", "UP", "N", "SIM", "NPY", "PT"]
+# F722: jaxtyping shape strings such as Float[Tensor, "batch dim"] read as forward references
+# N812: `import torch.nn.functional as F` is the PyTorch convention
+ignore = ["F722", "N812"]
+
+[tool.ruff.lint.per-file-ignores]
+# pytest-style rules apply to tests only
+"gister/**" = ["PT"]
+"scripts/**" = ["PT"]
+
+[tool.ruff.lint.pep8-naming]
+# B, L, D, K, V are kept in tests that compare against the legacy code
+extend-ignore-names = ["B", "D", "K", "L", "V"]
+
+[tool.ruff.lint.isort]
+known-first-party = ["gister"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"

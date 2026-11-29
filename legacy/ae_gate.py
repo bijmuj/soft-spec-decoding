@@ -40,7 +40,7 @@ import torch.nn.functional as F
 
 from common import DATA, RES
 
-CKPT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "ckpt")
+from common import CKPT  # noqa: E402
 GATE = {"dev_chat": (0.99, 0.01), "dev_math": (0.995, 0.005), "dev_code": (0.995, 0.005)}
 
 

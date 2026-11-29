@@ -3,13 +3,13 @@
 venv/
 __pycache__/
 *.pyc
-hf_cache/
+/hf_cache/
 .cache/
-data/
-ckpt/
-checkpoints/
-runs/
-logs/
+/data/
+/ckpt/
+/checkpoints/
+/runs/
+/logs/
 *.pt
 *.pth
 *.bin
@@ -26,3 +26,10 @@ tools/.neon_spend.tmp
 *.env
 tools/.neon_pending.json
 tools/.neon_replies/
+
+# job queue (operational state, not code)
+queue.txt
+queue.txt.*
+*.egg-info/
+.pytest_cache/
+.ruff_cache/

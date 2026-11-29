@@ -11,7 +11,7 @@ import os
 
 from huggingface_hub import HfApi
 
-from common import RES
+from common import HERE, RES
 
 REPO_DIR = r"C:\Users\aayus\Projects\soft-spec-decoding"
 
@@ -78,7 +78,7 @@ def main():
     card = CARD.replace("{rows}", "\n".join(rows)).replace("{configs}", "\n".join(configs)).replace("{{", "{").replace("}}", "}")
     api = HfApi()
     api.create_repo(args.repo, repo_type="dataset", exist_ok=True, private=False)
-    ops_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "hf_stage")
+    ops_dir = os.path.join(HERE, "hf_stage")
     os.makedirs(ops_dir, exist_ok=True)
     open(os.path.join(ops_dir, "README.md"), "w", encoding="utf-8").write(card)
     api.upload_file(path_or_fileobj=os.path.join(ops_dir, "README.md"), path_in_repo="README.md", repo_id=args.repo, repo_type="dataset")

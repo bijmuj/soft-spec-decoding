@@ -1,5 +1,7 @@
 # Results
 
+Scripts named in this file (`stage2.py`, `plan_full.py`, ...) are now in `legacy/`. New runs use the `gister` package and `scripts/` (see README.md, Code layout).
+
 ## Headline: measured speedup (updated 27 Nov 2026)
 
 Qwen3-8B 4-bit target on one idle RTX 4070 Ti, greedy, 20 prompts per benchmark, 256 new tokens, one decoding loop for
