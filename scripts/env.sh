@@ -33,6 +33,11 @@ export UV_PYTHON_INSTALL_DIR="$SCRATCH/uv/python"
 export UV_PYTHON_BIN_DIR="$SCRATCH/uv/bin"
 export UV_TOOL_DIR="$SCRATCH/uv/tools"
 export UV_TOOL_BIN_DIR="$SCRATCH/uv/bin"
+# The uv binary itself is installed here too (scripts/server_setup.md step 2), so put it on PATH.
+case ":$PATH:" in
+    *":$SCRATCH/uv/bin:"*) ;;
+    *) export PATH="$SCRATCH/uv/bin:$PATH" ;;
+esac
 
 # pip: wheel cache and any accidental `--user` install
 export PIP_CACHE_DIR="$SCRATCH/pip/cache"

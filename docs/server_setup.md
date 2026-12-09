@@ -58,8 +58,7 @@ git checkout layer-select
 curl -LsSf https://astral.sh/uv/install.sh | env UV_INSTALL_DIR=/scratch/bnp253/uv/bin \
     UV_UNMANAGED_INSTALL=/scratch/bnp253/uv/bin sh
 
-# 2. Everything else.
-export PATH=/scratch/bnp253/uv/bin:$PATH      # or add this line to ~/.bashrc (~100 bytes, still negligible)
+# 2. Everything else. setup_server.sh sources env.sh, which puts $SCRATCH/uv/bin on PATH.
 bash scripts/setup_server.sh
 bash scripts/verify_isolation.sh              # fails if anything significant ended up outside the checkout
 ```
@@ -92,7 +91,8 @@ cd /home/bnp253/soft-spec-decoding
 source scripts/env.sh && activate      # activates $VENV and sets every path above
 ```
 
-`activate` is a function defined by `env.sh`; it is the same as `source /scratch/bnp253/venv/bin/activate`. If you
+`env.sh` also prepends `/scratch/bnp253/uv/bin` to `PATH`, so `uv` works in every shell without a `~/.bashrc`
+line. `activate` is a function defined by `env.sh`; it is the same as `source /scratch/bnp253/venv/bin/activate`. If you
 prefer not to activate, call `/scratch/bnp253/venv/bin/python` directly - the environment variables come from
 `env.sh` either way.
 
