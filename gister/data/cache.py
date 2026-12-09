@@ -13,8 +13,14 @@ from gister.target import CACHED_LAYERS, CHUNK_LEN, FINAL_LAYER
 
 
 def parse_layer_spec(spec: str) -> tuple[int, ...]:
-    """'0:36:2' -> (0, 2, ..., 36); '18,24,30,36' -> (18, 24, 30, 36). The final layer is always included."""
-    if ":" in spec:
+    """'all' -> every layer; '0:36:2' -> (0, 2, ..., 36); '18,24,30,36' -> (18, 24, 30, 36).
+
+    The final normed state is always included, because it is what the decoder reconstructs.
+    """
+    spec = spec.strip().lower()
+    if spec in ("all", "*"):
+        layers = list(range(FINAL_LAYER + 1))
+    elif ":" in spec:
         start, stop, step = (int(part) for part in spec.split(":"))
         layers = list(range(start, stop + 1, step))
     else:

@@ -115,3 +115,15 @@ def test_legacy_checkpoint_names_still_load():
     cells, head_rows = torch.randn(2, 32, 64), torch.randn(2, 8, 64)
     with torch.no_grad():
         assert torch.allclose(source.encode(cells, head_rows)[0], target.encode(cells, head_rows)[0])
+
+
+def test_middle_row_error_ignores_pruned_layers():
+    model = ChunkAutoencoder(state_dim=8, layers=3, chunk_len=2, latent_size=8, width=16, depth=1, layer_gate=True)
+    cells = torch.zeros(1, 6, 8)
+    cells[:, :2] = 100.0  # a pruned layer whose reconstruction is nowhere near
+    decoded = torch.zeros(1, 6, 8)
+    gates = torch.tensor([[0.0, 1.0, 1.0]])
+    with_gate = train_stage1.middle_row_error(decoded, cells, final_rows=4, model=model, gates=gates)
+    without_gate = train_stage1.middle_row_error(decoded, cells, final_rows=4, model=model, gates=None)
+    assert float(with_gate) == 0.0  # layer 0 is off, so its rows are not scored
+    assert float(without_gate) > 0.0

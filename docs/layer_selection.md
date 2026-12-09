@@ -3,7 +3,8 @@
 ## Question
 
 The gist autoencoder reads a fixed grid of target layers: 18, 24, 30 and the final normed state 36. That set was
-chosen by hand, and it is the one thing in the pipeline that has never been learned. DFlare (arXiv 2606.02091)
+chosen by hand, and it is the one thing in the pipeline that has never been learned - the cache stores every layer,
+so the only thing standing between the drafter and a learned choice is the gate below. DFlare (arXiv 2606.02091)
 makes the same observation about DFlash and replaces the fixed fused feature with a layer-wise learned mixture of
 target hidden states, reporting gains over DFlash. This experiment asks whether the gist drafter benefits the same
 way:
@@ -18,6 +19,10 @@ top-1 agreement and total variation of the autoencoder's reconstruction against 
 
 ## Design
 
+The state cache holds **every** layer (0..36, ~155 GB). Caching a subset would answer the question before the
+experiment runs; the whole point is that nothing is fixed in advance, so `cache_states.py` defaults to `all` and
+`train_stage1.py` reads every layer the cache holds unless `--use-layers` says otherwise.
+
 The selector is `gister.selection.LayerSelector`: a two-layer MLP over each layer's normalized state, averaged
 over the chunk's 8 positions, scored against a learned key vector per layer, then squashed to one gate per layer.
 The gates multiply that layer's cells inside the encoder, so a closed gate means the layer is not read. The
@@ -27,14 +32,24 @@ Sparsity comes from `gate_l1 * mean(gate)` over the selectable layers. The gates
 than a softmax precisely because an L1 penalty on a weight vector that sums to one is constant and would select
 nothing.
 
+Two consequences of running the gate over all 37 layers, both handled in `stage1_loss`:
+
+- The middle-row reconstruction term is weighted by each layer's own gate (detached), and normalised by the kept
+  weight. Without that, the decoder is scored on rows of layers it was never shown, which pushes every gate back
+  open and cancels the L1 term. A pruned layer simply stops being a reconstruction target.
+- The final row is scored by the KL, cosine and token losses regardless of any gate, so the encoder always has to
+  read layer 36. That is the anchor that keeps a heavily regularised run from collapsing to "read nothing".
+
 Arms, all trained with `scripts/train_stage1.py` on the same data and steps:
 
 | Arm | Command flags | What it tests |
 |---|---|---|
 | A. baseline | `--use-layers 18,24,30,36` | the fixed hand-picked set (and the published recipe) |
-| B. gate | `--cache cache_all --layer-gate --gate-l1 L` | whether learning the mix helps at all |
+| B. gate | `--layer-gate --gate-l1 L` | whether learning the mix helps at all |
 | C. selected subset | `--use-layers <layers B kept>` | whether the gate's choice, frozen, is what pays |
 | D. matched control | `--use-layers <same count, shallow layers>` | whether B/C win by count rather than by which layers |
+
+All four read the same all-layer cache; only `--use-layers` and `--layer-gate` differ.
 
 C and D matter: B has more input rows than A, so any gain could be capacity rather than selection. C removes the
 extra rows; D asks whether "the right layers" beats "any layers".
@@ -65,12 +80,13 @@ Decide as follows, after the stage-2 number exists for the best arm:
 
 - Pre-step, no cache needed: `python scripts/layer_sweep.py` trains a next-8-token probe on every second target
   layer and reports per-layer accuracy and mean accepted run. A cheap prior for which layers should matter.
-- Cache: `python scripts/cache_states.py --name cache_all --layers 0:36:2` (19 layers, ~80 GB, one pass over the
-  training answers). Sampling every second layer is enough to see a trend, and it still contains 18/24/30/36, so
-  the baseline arm reads the same rows as the published checkpoint.
+- Cache: `python scripts/cache_states.py --name cache` (all 37 layers, ~155 GB, one pass over the training
+  answers). Writes are sequential, so the run is bound by disk throughput. `--layers 0:36:2` halves it to ~80 GB if
+  you want a quick pass first, at the cost of not being able to select odd layers.
 - Training: the published recipe is 8,000 steps at batch 96 with a 512-wide, 4-layer autoencoder, 20M parameters,
-  about 13-30 minutes on a single modern GPU at four input layers. Nineteen layers is roughly 5x the activation
-  memory in the encoder and 5x the memmap traffic; start with `--smoke`, then `--batch 48` if it OOMs.
+  about 13-30 minutes on a single modern GPU at four input layers. All 37 layers is 296 input cells: roughly 10x
+  the activation memory and 10x the memmap traffic per step. Start with `--smoke`, then `--batch 32` and raise it
+  while watching VRAM. Step time, not step count, is what changes.
 
 ## Known caveats
 
@@ -82,5 +98,9 @@ Decide as follows, after the stage-2 number exists for the best arm:
   a statement about what the *encoder* uses, not about what the predictor needs; stage-2 acceptance is the check.
 - Gate values are trained jointly with the autoencoder, so a "closed" gate is only evidence given the rest of the
   run. Comparing B against C is what separates the gate's choice from the gate's extra capacity.
+- The gate is per chunk and content dependent, so a layer can be on for code and off for chat. Report the mean gate
+  per split, not only the average over all dev data; a bimodal gate on a layer is a real result, not noise.
+- With 37 candidates the L1 weight has a much wider range than with four. Sweep 1e-2 / 1e-3 / 1e-4 and pick by the
+  number of layers kept, not by the loss: at 1e-2 expect a handful of layers, at 1e-4 most of them.
 - 2,000 training answers is small (512k positions). The published runs overfit at 154M predictor parameters, so a
   bigger selector is not the way to spend the budget; `--gate-width 256` is deliberate.

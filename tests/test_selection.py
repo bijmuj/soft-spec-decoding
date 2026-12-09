@@ -108,6 +108,8 @@ def test_gates_change_the_encoding():
 
 
 def test_parse_layer_spec_covers_the_final_layer_once():
+    assert parse_layer_spec("all") == tuple(range(37))
+    assert parse_layer_spec("ALL") == tuple(range(37))
     assert parse_layer_spec("0:36:2") == tuple(range(0, 37, 2))
     assert 36 in parse_layer_spec("0:36:4")
     assert parse_layer_spec("18,24,30,36") == (18, 24, 30, 36)

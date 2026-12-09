@@ -101,13 +101,16 @@ prefer not to activate, call `/scratch/bnp253/venv/bin/python` directly - the en
 ```bash
 python scripts/download_data.py                       # 11 MB: 2,000 train answers + 120 dev answers
 python scripts/download_pretrained.py                 # 130 MB: the published autoencoder, into $GISTER_ROOT/ckpt
-python scripts/cache_states.py --name cache --layers 18,24,30,36
+python scripts/cache_states.py --name cache
 ```
 
 The last step is the expensive one: it runs Qwen3-8B (4-bit NF4, ~6 GB VRAM) once over the 2,000 training answers
-(512,380 positions) and the 120 dev answers, and writes ~4.2 GB per cached layer, so 17 GB here. It also writes
-the normalization statistics and the LM head, which the autoencoder reads from disk. `--smoke` first if you want a
-two-minute sanity check of the whole chain.
+(512,380 positions) and the 120 dev answers, and writes ~4.2 GB per cached layer, so ~155 GB for all 37 layers.
+Caching everything once is deliberate: the layer-selection experiment must not have its answer chosen by the cache,
+and every arm (the fixed 18/24/30/36 baseline included) then reads from this one directory. It also writes the
+normalization statistics and the LM head, which the autoencoder reads from disk. `--smoke` first if you want a
+two-minute sanity check of the whole chain. Writes are sequential, so the run is bound by disk throughput; it
+prints rows/minute per split.
 
 Then reproduce the published gate:
 
@@ -124,9 +127,8 @@ python scripts/eval_stage1.py --name gist_hf_z2048     # 99.4 / 99.0 / 97.3% top
 | uv wheel cache | 3-6 GB | safe to delete between setups |
 | Qwen3-8B in the HF hub | ~16 GB | one download per machine |
 | state cache, per layer | 4.2 GB | 512,380 rows x 4,096 dims x fp16 |
-| state cache, `18,24,30,36` | ~17 GB | what the published autoencoder and stage 2 read |
-| state cache, `0:36:2` (19 layers) | ~80 GB | candidates for the layer-selection experiment |
-| state cache, all 37 layers | ~155 GB | only if the gate ends up wanting odd layers |
+| state cache, all 37 layers | ~155 GB | the default, and the only cache the experiment needs |
+| state cache, `18,24,30,36` | ~17 GB | only if you deliberately cache a subset |
 | autoencoder checkpoint | 130 MB | ~20M parameters |
 | encoded chunk latents (`zcache`) | ~8 GB per 2M rows | written by `train_stage2.py` on first use |
 
@@ -140,15 +142,17 @@ Training does not need a terminal: the project's `tools/run_queue.sh` runs `queu
 
 ```bash
 cat > queue.txt <<'EOF'
-python scripts/train_stage1.py --cache cache_all --layer-gate --gate-l1 1e-3 --name gate1e-3
-python scripts/train_stage1.py --cache cache_all --layer-gate --gate-l1 1e-4 --name gate1e-4
+python scripts/train_stage1.py --layer-gate --gate-l1 1e-3 --batch 32 --name gate1e-3
+python scripts/train_stage1.py --layer-gate --gate-l1 1e-4 --batch 32 --name gate1e-4
+python scripts/train_stage1.py --use-layers 18,24,30,36 --name base4
 EOF
 nohup bash tools/run_queue.sh > $GISTER_ROOT/logs/queue.log 2>&1 &
 ```
 
-Watch VRAM: the autoencoder's encoder sees `layers x 8` cells, so 19 candidate layers at `--batch 96` is roughly
-five times the activation memory of the four-layer configuration. Drop `--batch` (or `--d`) if it OOMs; the loss is
-averaged per batch, so 48 works without changing the recipe.
+Watch VRAM: the autoencoder's encoder sees `layers x 8` cells, so 37 layers is 296 cells, roughly ten times the
+activation memory of the four-layer configuration. Start the all-layer arm at `--batch 32` and raise it while
+watching VRAM; the loss is averaged per batch, so a smaller batch does not change the recipe. Step time is also
+I/O bound (296 fp16 rows per chunk are read from the memmap), so do not expect the four-layer throughput.
 
 ## 8. Keeping home clean
 

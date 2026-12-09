@@ -1,4 +1,4 @@
-"""Cache Qwen3-8B (4-bit NF4) hidden states at every candidate layer, for layer selection and the stage-1 gate.
+"""Cache Qwen3-8B (4-bit NF4) hidden states at every layer, so layer selection is a free choice later.
 
 For each answer position p whose state predicts token p+1 (from the last prompt position to the second-last response
 token) this stores the hidden state after each layer in `--layers` as an fp16 row:
@@ -8,15 +8,20 @@ token) this stores the hidden state after each layer in `--layers` as an fp16 ro
     data/<name>/stats_L<layer>.pt      mean, std, max |x| over the train split
     data/<name>/lm_head.pt             the target's LM-head weight, bf16
 
-Index 36 is the final norm output, the state the LM head reads. It must be in `--layers`: the autoencoder's decoder
+The default is every layer (0 .. 36). Caching a hand-picked subset would decide the layer-selection experiment
+before it runs: the point is for the autoencoder's gate to choose, and `--use-layers` on the same cache is how a
+fixed-subset arm (the 18/24/30/36 baseline, or whatever the gate keeps) is trained afterwards. One all-layer cache
+therefore serves every arm, including the published autoencoder, which reads 18/24/30/36 from it.
+
+Index 36 is the final norm output, the state the LM head reads. It is always cached: the autoencoder's decoder
 target and everything scored against the target's own top-1 go through that row.
 
-Cost: about 4.2 GB per layer for the 512k train positions, so `--layers 0:36:2` (every second layer, 19 rows,
-including 18/24/30/36) is about 80 GB, and all 37 layers is about 155 GB. Keep caches on the scratch filesystem
-(GISTER_ROOT) and never in the repo. `--smoke` runs two answers per split into <name>_smoke.
+Cost: about 4.2 GB per layer for the 512k train positions, so all 37 layers is about 155 GB and a stride-2 subset
+(19 layers) is about 80 GB. Keep caches on the scratch filesystem (GISTER_ROOT), never in the repo. `--smoke` runs
+two answers per split into <name>_smoke.
 
-Run:    python scripts/cache_states.py --name cache --layers 0:36:2
-        python scripts/cache_states.py --name cache4 --layers 18,24,30,36   # what the published AE reads
+Run:    python scripts/cache_states.py --name cache                 # every layer, ~155 GB
+        python scripts/cache_states.py --name cache --layers 0:36:2 # half the layers, ~80 GB, for a quick pass
 Output: data/<name>/..., results/<name>_cache.json
 """
 
@@ -46,15 +51,15 @@ class CacheConfig:
 
     name: str = option("cache", "cache directory under data/ (never in the repo)")
     layers: str = option(
-        "0:36:2",
-        "candidate layers: 'a:b:s' range or a comma list; 36 (the final normed state) is always included",
+        "all",
+        "layers to cache: 'all' (default, 0..36), an 'a:b:s' range, or a comma list; 36 is always included",
     )
     long: bool = option(False, "use the answers continued to 1,024 tokens (*_long)")
     smoke: bool = option(False, "two answers per split, into <name>_smoke, for a first end-to-end check")
 
 
 def parse_layers(spec: str) -> tuple[int, ...]:
-    """'0:36:2' -> (0, 2, ..., 36); '18,24,30,36' -> (18, 24, 30, 36). The final layer is always included."""
+    """'all', '0:36:2' or '18,24,30,36'; the final normed state is always included."""
     return parse_layer_spec(spec)
 
 

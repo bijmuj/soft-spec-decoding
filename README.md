@@ -15,12 +15,12 @@ DFlash's fixed set.
 | Path | What it is |
 |---|---|
 | `gister/models/stage1.py` | `ChunkAutoencoder`: 8 positions x L layers -> a 2,048-number latent -> the same cells |
-| `gister/selection.py` | `LayerSelector`: the small MLP that gates layers, plus its L1 penalty and reporting |
+| `gister/selection.py` | `LayerSelector`: the small MLP that gates all 37 layers, plus its L1 penalty and reporting |
 | `gister/models/stage2.py` | `NextChunkPredictor`: the current chunk (and its latent) -> the next chunk's latent |
 | `gister/models/span.py` | the long-span variant: a gist over 32 chunks and a decoder that drafts a 256-token span |
 | `gister/data/` | memory-mapped state caches, normalization statistics, chunk rounds, tokenized answers |
 | `gister/target.py` | the target's constants: Qwen3-8B, cached layers, chunk length |
-| `scripts/cache_states.py` | builds the state cache at every candidate layer (the expensive, one-time step) |
+| `scripts/cache_states.py` | builds the state cache at every layer, 0..36 (the expensive, one-time step) |
 | `scripts/train_stage1.py` | trains the autoencoder, with `--layer-gate` for the selection experiment |
 | `scripts/eval_stage1.py` | scores a trained (or the published) autoencoder on the dev splits |
 | `scripts/download_pretrained.py` | fetches the published autoencoder from Hugging Face |
@@ -48,17 +48,17 @@ git checkout layer-select
 bash scripts/setup_server.sh          # venv + packages under /scratch/bnp253
 source scripts/env.sh && activate
 
-python scripts/download_data.py                                    # 11 MB of tokenized answers
-python scripts/download_pretrained.py                              # the published 2,048-dim autoencoder (130 MB)
-python scripts/cache_states.py --name cache --layers 18,24,30,36   # ~17 GB, needed to score the AE
-python scripts/eval_stage1.py --name gist_hf_z2048                 # reproduces 99.4 / 99.0 / 97.3% agreement
+python scripts/download_data.py            # 11 MB of tokenized answers
+python scripts/download_pretrained.py      # the published 2,048-dim autoencoder (130 MB)
+python scripts/cache_states.py --name cache  # every layer 0..36, ~155 GB, one pass
+python scripts/eval_stage1.py --name gist_hf_z2048   # reads 18/24/30/36 from it: 99.4 / 99.0 / 97.3%
 ```
 
-Then the selection experiment:
+Then the selection experiment, on the same cache - nothing is pre-selected:
 
 ```bash
-python scripts/cache_states.py --name cache_all --layers 0:36:2     # ~80 GB, 19 candidate layers
-python scripts/train_stage1.py --cache cache_all --layer-gate --gate-l1 1e-3 --name gate1e-3
+python scripts/train_stage1.py --layer-gate --gate_l1 1e-3 --batch 32 --name gate1e-3
+python scripts/train_stage1.py --use-layers 18,24,30,36 --name base4    # the fixed-set baseline
 ```
 
 Nothing but the checkout is allowed to touch `$HOME`; `bash scripts/verify_isolation.sh` proves it.

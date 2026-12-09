@@ -18,13 +18,17 @@ which layers the autoencoder actually chose (the DFlare layer-wise selection ide
 Defaults reproduce the published best run, `gist_hf_z2048` (z2048, head feature on, a token loss of 1.0), which
 reached 99.4 / 99.0 / 97.3% top-1 agreement on math / code / chat.
 
-Modes: with `--use-layers` the autoencoder reads only those layers (the ablation "train on the layers the gate
-picked"). Without it, every layer the cache holds is read. `--train-caches` mixes more caches into training while
-dev stays on `--cache`.
+Without `--use-layers` the autoencoder reads every layer the cache holds, which is what the selection arm wants:
+the gate, not the cache, decides what is read. `--use-layers` is for the fixed-subset arms on the same cache (the
+published 18/24/30/36 recipe, or the set the gate ended up keeping). `--train-caches` mixes more caches into
+training while dev stays on `--cache`.
 
-Run:    python scripts/train_stage1.py --name gist_hf_z2048                     # reproduce the published AE
-        python scripts/train_stage1.py --layer-gate --gate-l1 1e-3 --steps 8000 # the selection experiment
-        python scripts/train_stage1.py --use-layers 18,24,30,36 --train-caches cache_pb
+A 37-layer cache means 37 x 8 = 296 input cells instead of 32, so the encoder and decoder activations grow by
+roughly 10x. Start at `--batch 32` for the all-layer arm and raise it while watching VRAM.
+
+Run:    python scripts/train_stage1.py --layer-gate --gate-l1 1e-3 --name gate1e-3   # selection, every layer
+        python scripts/train_stage1.py --use-layers 18,24,30,36 --name base4         # the fixed baseline
+        python scripts/train_stage1.py --name gist_hf_z2048 --use-layers 18,24,30,36 --steps 8000
 Output: ckpt/ae_<name>.pt, results/ae_gate_<name>.json
 """
 
@@ -91,6 +95,23 @@ def batch_source(config: Stage1Config, layers: tuple[int, ...]):
     return caches[0] if len(caches) == 1 else MultiStateCache(caches)
 
 
+def middle_row_error(
+    decoded: Tensor, cells: Tensor, final_rows: int, model: ChunkAutoencoder, gates: Tensor | None
+) -> Tensor:
+    """Mean squared error on the non-final rows, weighted by the layer gate when there is one.
+
+    With a gate, a pruned layer's rows are not a reconstruction target: the decoder was never shown that layer, so
+    scoring it would push the gate back open. Each layer's error is weighted by its own gate (detached, so the
+    penalty cannot be dodged by differentiating the weight) and normalised by the kept weight.
+    """
+    error = (decoded[:, :final_rows] - cells[:, :final_rows]).pow(2)
+    if gates is None:
+        return error.mean()
+    per_layer = error.view(len(cells), model.layers - 1, model.chunk_len, -1)
+    weights = gates[:, : model.layers - 1].detach()[:, :, None, None]
+    return (per_layer * weights).sum() / (weights.sum().clamp_min(1e-6) * per_layer.shape[2] * per_layer.shape[3])
+
+
 def stage1_loss(model: ChunkAutoencoder, cells: Tensor, head: LMHead, config: Stage1Config) -> tuple[Tensor, dict]:
     """The stage-1 objective for one batch of normalized cells, plus the numbers worth logging."""
     final_rows = model.layers * model.chunk_len - model.chunk_len
@@ -113,8 +134,9 @@ def stage1_loss(model: ChunkAutoencoder, cells: Tensor, head: LMHead, config: St
     loss = kl + config.cos_w * (1 - F.cosine_similarity(decoded_final, target_input, dim=-1)).mean()
     if config.ce:
         loss = loss + config.ce * F.nll_loss(decoded_log_probs, top1)
-    if model.layers > 1:
-        loss = loss + config.mid_w * (decoded[:, :final_rows] - cells[:, :final_rows]).pow(2).mean()
+    gates = None if model.selector is None else model.gates(cells).float()
+    if model.layers > 1 and config.mid_w:
+        loss = loss + config.mid_w * middle_row_error(decoded, cells, final_rows, model, gates)
     mean32, var32 = mean.float(), log_var.float()
     prior_kl = (0.5 * (mean32**2 + var32.exp() - 1 - var32)).mean((0, 1)).clamp_min(config.floor).sum()
     loss = loss + config.beta * prior_kl
@@ -123,8 +145,7 @@ def stage1_loss(model: ChunkAutoencoder, cells: Tensor, head: LMHead, config: St
         "prior_kl": prior_kl.item(),
         "agree_train": (decoded_log_probs.argmax(-1) == top1).float().mean().item(),
     }
-    if model.selector is not None:
-        gates = model.gates(cells).float()
+    if gates is not None:
         penalty = model.selector.l1(gates)
         loss = loss + config.gate_l1 * penalty
         stats["gate_l1"] = penalty.item()
