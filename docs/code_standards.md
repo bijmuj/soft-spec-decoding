@@ -1,7 +1,7 @@
 # Code standards
 
 These rules apply to everything under `gister/`, `scripts/` and `tests/`. `ruff check`, `ruff format --check` and
-`pytest` enforce the mechanical ones. The rest are checked in review. Code under `legacy/` is frozen and exempt.
+`pytest` enforce the mechanical ones. The rest are checked in review.
 
 The goal is research code that someone else can read, rerun and trust. A result is only as good as the code
 that produced it, so the code is held to the same standard as the write-up.
@@ -13,17 +13,17 @@ gister/            the library: everything reusable, no command-line parsing, no
   paths.py         the one place that knows where data, checkpoints, results and logs live
   target.py        facts about the target model (id, cached layers, chunk length), constants only
   target_model.py  loading the target and its tokenizer
-  prompts.py       train, dev and eval prompt sets
   config.py        dataclass configs, command-line parsing, run names, git state
   data/            cached states, normalization, drafting rounds, encoded latents
   head.py          the frozen LM head
   metrics.py       accepted tokens per round and related measures
   nn/              building blocks and schedules shared by models
   models/          one module per model family
+  selection.py     the learned layer gate, with its L1 penalty and reporting
+  stage1_eval.py   the offline gate for a trained stage-1 autoencoder
   checkpoints.py   saving, loading, legacy weight names
 scripts/           entry points: a config dataclass, a main(config), and orchestration only
 tests/             pytest, CPU only, seconds to run
-legacy/            frozen scripts behind past results
 docs/              this file and other notes about the code
 ```
 
@@ -90,8 +90,8 @@ one function.
 
 - Imports go at the top of the module, as PEP 8 asks. No imports inside functions.
 - A module that most of the code needs (constants, the data layer, the models) imports only torch, numpy,
-  einops and other light libraries. Heavy libraries that only some scripts need (`transformers`, `datasets`)
-  live in their own modules (`target_model.py`, `prompts.py`), and only the scripts that use them import those.
+  einops and other light libraries. Heavy libraries that only some scripts need (`transformers`)
+  live in their own module (`target_model.py`), and only the scripts that use them import those.
   `tests/test_imports.py` checks that the core modules load without `transformers` or `datasets`.
 - Import names from the module that defines them, not through a re-export in another module.
 

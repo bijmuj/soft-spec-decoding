@@ -1,0 +1,16 @@
+# Runtime dependencies. torch is installed separately, from the index that matches the server's CUDA driver:
+#   uv pip install --python "$VENV/bin/python" torch --index-url https://download.pytorch.org/whl/cu128
+# The versions match pyproject.toml; they are repeated here so `uv pip install -r requirements.txt` works without
+# resolving the project (which would try to pull torch from PyPI).
+numpy>=2.0
+einops>=0.8
+jaxtyping>=0.3
+transformers>=5.0
+bitsandbytes>=0.50
+accelerate>=1.0
+safetensors>=0.8
+huggingface_hub>=2.0
+
+# development
+pytest>=9
+ruff>=0.17

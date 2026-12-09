@@ -6,6 +6,7 @@ __pycache__/
 /hf_cache/
 .cache/
 /data/
+/tokens/
 /ckpt/
 /checkpoints/
 /runs/

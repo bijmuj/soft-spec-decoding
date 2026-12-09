@@ -1,81 +1,74 @@
-# Soft speculative decoding experiments
+# Gister: a latent drafter for lossless speculative decoding
 
-**Current state and next tasks: [AGENT_NOTES.md](AGENT_NOTES.md).** The Qwen2.5 sections below describe the first phase.
+A drafter for Qwen3-8B that never sees tokens. The target's hidden states over a chunk of 8 positions are
+compressed by an autoencoder into a short latent; a small predictor regresses the *next* chunk's latent; the
+autoencoder's decoder and the target's frozen LM head turn that latent into draft tokens, which the target verifies
+as usual, so the output is exactly the target's.
 
-Can a target LLM and its drafter cooperate on distributions ("soft tokens") instead of hard
-guesses, while the output stays exactly the target's? Code for the experiments in
-[PLAN.md](PLAN.md). Results are in [RESULTS.md](RESULTS.md).
+This branch is the layer-selection experiment: the autoencoder's input is a grid of cached layers, and a small MLP
+with an L1 penalty chooses which of those layers it actually reads (`gister/selection.py`). The idea is DFlare's
+(arXiv 2606.02091), which gives a DFlash drafter a learned layer-wise mixture of target hidden states instead of
+DFlash's fixed set.
 
-**Status: work in progress, small scale.** All planned arms are evaluated (greedy and T=1, 30 prompts per set).
-Most positive results reproduce known findings at small scale, and soft inputs gave nothing over hard guesses.
-The one open question is whether a latent plan from the target helps a block drafter more than its hidden
-state does. See "Relation to prior work" in RESULTS.md for positioning and the decision rules.
+## What is here
 
-- A drafter failure analysis is in `results/failures_summary.json`, with examples in `results/failure_examples_sample.json`.
-- A literature review is in [reports/](reports/Latent%20planning%20for%20speculative%20decoding.md).
-
-Related negative result: [bijmuj/EmbeddingSuperPosition](https://github.com/bijmuj/EmbeddingSuperPosition)
-found that soft-prior (embedding superposition) inputs to DFlash and EAGLE-3 drafters did not raise
-acceptance length.
-
-Target: Qwen2.5-1.5B-Instruct. Drafter: Qwen2.5-0.5B-Instruct (same tokenizer). One RTX 4070 Ti (12 GB), Windows 11.
-
-## Code layout
-
-The current drafter (Gister, Qwen3-8B target) lives in the `gister` package. Entry points are in `scripts/`:
-`train_stage2.py` (chunk drafter), `train_span.py` (long-span gist drafter) and `layer_sweep.py` (target layer
-probes). Each takes a typed config (`--help` lists every flag), names its run after the flags that differ from
-the defaults, and records the config and git commit in its results file. Rules for the code are in
-[docs/code_standards.md](docs/code_standards.md).
-
-```powershell
-.\.venv\Scripts\python -m pip install -e ".[dev]"
-.\.venv\Scripts\python -m pytest
-.\.venv\Scripts\python scripts/train_stage2.py --help
-```
-
-Large files stay out of git and live under `data/`, `ckpt/` and `logs/` at the repository root, or wherever
-`GISTER_ROOT` points. Long jobs go through `tools/run_queue.sh`, which runs the commands in `queue.txt` one at a
-time.
-
-The scripts behind earlier results are in [legacy/](legacy/README.md), unchanged apart from their paths.
-
-## First-phase files (now in legacy/)
-
-| File | What it does |
+| Path | What it is |
 |---|---|
-| `model.py` | Self-written Qwen2 forward pass loaded from the HF safetensors. Position-gated LoRA (`gate=g` adds the LoRA delta only to chunk rows ≥ g), soft inputs `Eᵀq`, a static KV cache, and CUDA-graph replay of decode chunks. Every arm runs through it, so they share kernels. |
-| `decode.py` | Decoding loops at batch size 1: AR, classic SD, block-drafter SD (Arm D), and the soft-tail family: Jacobi, training-free soft Jacobi, Arm C, C-hard and C+D. All share one `verify` (greedy match or standard rejection sampling). |
-| `test_exactness.py` | Exactness harness: parity with HF, same-layout bitwise check of the gated LoRA (hard-row logits and kept KV), cross-layout drift (informational), and a chi-square test of the rejection sampler. |
-| `gen_data.py` | Self-distilled training data: the target's own responses (half greedy, half T=1). |
-| `train.py` | Arm C (`--arm C --inp soft/hard`) and Arm D (`--arm D --label d1..d4 --inp soft/hard`) training with packed blocks over a no-grad base context KV. |
-| `arm0.py` | Arm 0 diagnostic: teacher-forced vs free-running per-offset accuracy. |
-| `eval.py` | Runs method specs on prompt sets and writes `results/<name>.json` (τ, per-position acceptance, wall-clock speedup, exactness). |
-| `common.py` | Train, dev and eval prompt sets (disjoint). Now `gister.prompts`. |
+| `gister/models/stage1.py` | `ChunkAutoencoder`: 8 positions x L layers -> a 2,048-number latent -> the same cells |
+| `gister/selection.py` | `LayerSelector`: the small MLP that gates layers, plus its L1 penalty and reporting |
+| `gister/models/stage2.py` | `NextChunkPredictor`: the current chunk (and its latent) -> the next chunk's latent |
+| `gister/models/span.py` | the long-span variant: a gist over 32 chunks and a decoder that drafts a 256-token span |
+| `gister/data/` | memory-mapped state caches, normalization statistics, chunk rounds, tokenized answers |
+| `gister/target.py` | the target's constants: Qwen3-8B, cached layers, chunk length |
+| `scripts/cache_states.py` | builds the state cache at every candidate layer (the expensive, one-time step) |
+| `scripts/train_stage1.py` | trains the autoencoder, with `--layer-gate` for the selection experiment |
+| `scripts/eval_stage1.py` | scores a trained (or the published) autoencoder on the dev splits |
+| `scripts/download_pretrained.py` | fetches the published autoencoder from Hugging Face |
+| `scripts/download_data.py` | fetches the tokenized answers |
+| `scripts/train_stage2.py` | trains the chunk predictor against a frozen stage-1 autoencoder |
+| `scripts/layer_sweep.py` | a cheap probe: how much of the next 8 tokens each target layer carries |
+| `scripts/env.sh` | every cache redirected under `/scratch` (the server's home has a 4 GB quota) |
 
-## Reproduce
+Set-up on a compute server, including the scratch-only `uv`/`pip`/venv layout and the exact commands:
+[docs/server_setup.md](docs/server_setup.md). The experiment itself, its arms and its decision rule:
+[docs/layer_selection.md](docs/layer_selection.md). Code rules: [docs/code_standards.md](docs/code_standards.md).
 
-```powershell
-py -3.12 -m venv .venv
-.\.venv\Scripts\python -m pip install torch --index-url https://download.pytorch.org/whl/cu128
-.\.venv\Scripts\python -m pip install transformers datasets peft accelerate numpy
+## Quick start (no GPU, code only)
+
+```bash
+python -m pytest
+ruff check . && ruff format --check .
 ```
 
-Then, in order (see RESULTS.md for the exact commands and settings behind each table):
+## On the server
 
-```powershell
-.\.venv\Scripts\python legacy/test_exactness.py --hf
-.\.venv\Scripts\python legacy/gen_data.py --n_chat 4000 --n_math 2500
-.\.venv\Scripts\python legacy/arm0.py --sets gsm8k:40 mtbench:40 humaneval:40 --drafters base --out arm0_base
-.\.venv\Scripts\python legacy/train.py --arm D --label d3 --inp soft --steps 1500 --name d3_soft
-.\.venv\Scripts\python legacy/train.py --arm C --inp soft --steps 1500 --name c_soft
-.\.venv\Scripts\python legacy/eval.py --sets mtbench:40 gsm8k:40 humaneval:40 --methods "sd:g=5" "jacobi:H=8" "C:ckpt=c_soft,H=4,S=8" --out example
+```bash
+git clone git@github.com:bijmuj/soft-spec-decoding.git ~/soft-spec-decoding && cd ~/soft-spec-decoding
+git checkout layer-select
+bash scripts/setup_server.sh          # venv + packages under /scratch/bnp253
+source scripts/env.sh && activate
+
+python scripts/download_data.py                                    # 11 MB of tokenized answers
+python scripts/download_pretrained.py                              # the published 2,048-dim autoencoder (130 MB)
+python scripts/cache_states.py --name cache --layers 18,24,30,36   # ~17 GB, needed to score the AE
+python scripts/eval_stage1.py --name gist_hf_z2048                 # reproduces 99.4 / 99.0 / 97.3% agreement
 ```
 
-Models and datasets download to the default Hugging Face cache (`~/.cache/huggingface`). Generated data, checkpoints and logs go to `data/`, `ckpt/` and `logs/`, all git-ignored. Only `results/*.json` and the code are committed.
+Then the selection experiment:
 
-## Notes
+```bash
+python scripts/cache_states.py --name cache_all --layers 0:36:2     # ~80 GB, 19 candidate layers
+python scripts/train_stage1.py --cache cache_all --layer-gate --gate-l1 1e-3 --name gate1e-3
+```
 
-- Run legacy scripts from the repo root as `python legacy/<script>.py` (they import each other from `legacy/`).
-- On Windows without Developer Mode, the HF cache copies files instead of symlinking them. That only costs disk space.
-- At exit, Python 3.12.0 prints a harmless `ResourceTracker ... _recursion_count` traceback from the `multiprocess` package.
+Nothing but the checkout is allowed to touch `$HOME`; `bash scripts/verify_isolation.sh` proves it.
+
+## Where the rest of the work is
+
+Everything this branch drops (the legacy self-written Qwen2 forward pass, the earlier soft-token arms, the DFlash
+comparisons, the research notes, the deck, every raw `results/*.json`) is on `main` and in the git history. Nothing
+was rewritten. Large artifacts live outside git:
+
+- states, latents and checkpoints under `$GISTER_ROOT` (`/scratch/bnp253/gister`) - never in the repo
+- the published checkpoints: `ablastvacant/soft-spec-decoding-ae-gate` on Hugging Face
+- the tokenized answers: `ablastvacant/soft-spec-decoding-qwen3-8b-answers`

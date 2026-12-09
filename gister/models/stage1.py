@@ -1,10 +1,10 @@
-"""Stage 1: an autoencoder that compresses one chunk of target states into a short latent (trained by the legacy
-ae_gate.py, frozen here).
+"""Stage 1: an autoencoder that compresses one chunk of target states into a short latent.
 
-Input grid: 4 cached layers x 8 positions of z-scored states. The encoder reads the 32 cells plus `latent_tokens`
-query tokens and returns their mean and log-variance. The decoder reads the latent tokens plus 32 cell queries and
-rebuilds the cells. With `head_feature`, the encoder also gets the LM-head row of each final-layer state's own
-top-1 token (a deterministic function of the input).
+Input grid: `layers` cached layers x `chunk_len` positions of z-scored states. The encoder reads the cells plus
+`latent_tokens` query tokens and returns their mean and log-variance. The decoder reads the latent tokens plus one
+cell query each and rebuilds the cells. With `head_feature`, the encoder also gets the LM-head row of each
+final-layer state's own top-1 token (a deterministic function of the input). With `layer_gate`, a `LayerSelector`
+MLP gates the cells of each layer (see gister.selection), so the model chooses which target layers to read.
 """
 
 from dataclasses import dataclass
@@ -19,6 +19,7 @@ from torch import Tensor
 from gister.checkpoints import load_checkpoint, load_weights
 from gister.nn.blocks import POSITION_INIT_STD, transformer_stack
 from gister.paths import DATA
+from gister.selection import LayerSelector, gate_cells
 from gister.target import CACHED_LAYERS, FINAL_LAYER
 
 
@@ -50,6 +51,8 @@ class ChunkAutoencoder(nn.Module):
         latent_tokens: int = 4,
         depth: int = 4,
         head_feature: bool = False,
+        layer_gate: bool = False,
+        gate_width: int = 256,
     ):
         super().__init__()
         self.layers, self.chunk_len = layers, chunk_len
@@ -71,6 +74,12 @@ class ChunkAutoencoder(nn.Module):
         self.decoder = transformer_stack(width, depth)
         self.out_norm = nn.LayerNorm(width)
         self.out = nn.Linear(width, state_dim)
+        # Appended last so checkpoints without a gate keep loading with strict=True.
+        self.selector = LayerSelector(state_dim, layers, chunk_len, gate_width) if layer_gate else None
+
+    def gates(self, cells: Float[Tensor, "batch cells state_dim"]) -> Float[Tensor, "batch layers"] | None:
+        """Per-chunk layer gates, or None when every cached layer is read equally."""
+        return None if self.selector is None else self.selector.gates(cells)
 
     def encode(
         self,
@@ -79,6 +88,8 @@ class ChunkAutoencoder(nn.Module):
     ) -> tuple[Tensor, Tensor]:
         """Mean and log-variance of the latent, each (batch, latent_tokens, latent_dim)."""
         embedded = self.state_in(cells) + self.encoder_cell_pos
+        if self.selector is not None:
+            embedded = embedded * gate_cells(self.selector.gates(cells), self.chunk_len)
         if self.head_feature_in is not None:
             final_rows = embedded[:, -self.chunk_len :] + self.head_feature_in(head_rows)
             embedded = torch.cat([embedded[:, : -self.chunk_len], final_rows], 1)
@@ -110,12 +121,19 @@ class FrozenStage1:
 
 
 def load_stage1(name: str, device: str) -> FrozenStage1:
-    """Load ckpt/ae_<name>.pt (written by legacy ae_gate.py), frozen and in eval mode."""
+    """Load ckpt/ae_<name>.pt, frozen and in eval mode.
+
+    Written by either the legacy `ae_gate.py` or `scripts/train_stage1.py`; both save `{"model", "args"}`.
+    """
     checkpoint = load_checkpoint(f"ae_{name}")
     args = checkpoint["args"]
     assert not args.get("ctx") or args.get("nocond"), "context-conditioned stage-1 models are not supported"
-    layers = CACHED_LAYERS if args["rows"] == "full" else (FINAL_LAYER,)
-    state_dim = torch.load(DATA / args.get("cache", "cache") / "lm_head.pt", map_location="cpu", mmap=True).shape[1]
+    cache_dir = DATA / args.get("cache", "cache")
+    if args.get("use_layers"):
+        layers = tuple(int(layer) for layer in args["use_layers"])
+    else:
+        layers = CACHED_LAYERS if args["rows"] == "full" else (FINAL_LAYER,)
+    state_dim = torch.load(cache_dir / "lm_head.pt", map_location="cpu", mmap=True).shape[1]
     model = ChunkAutoencoder(
         state_dim=state_dim,
         layers=len(layers),
@@ -124,6 +142,8 @@ def load_stage1(name: str, device: str) -> FrozenStage1:
         width=args.get("d", 512),
         depth=args.get("depth", 4),
         head_feature=args.get("headfeat", False),
+        layer_gate=args.get("layer_gate", False),
+        gate_width=args.get("gate_width", 256),
     )
     load_weights(model, checkpoint["model"], legacy=True)
     model.to(device).eval().requires_grad_(False)
@@ -131,7 +151,7 @@ def load_stage1(name: str, device: str) -> FrozenStage1:
         model=model,
         name=name,
         train_args=args,
-        cache_dir=DATA / args.get("cache", "cache"),
+        cache_dir=cache_dir,
         layers=layers,
         chunk_len=args["k"],
     )

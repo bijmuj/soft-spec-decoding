@@ -9,7 +9,29 @@ from jaxtyping import Bool, Float, Int
 from torch import Tensor
 
 from gister.data.stats import LayerStats, load_layer_stats
-from gister.target import CACHED_LAYERS, CHUNK_LEN
+from gister.target import CACHED_LAYERS, CHUNK_LEN, FINAL_LAYER
+
+
+def parse_layer_spec(spec: str) -> tuple[int, ...]:
+    """'0:36:2' -> (0, 2, ..., 36); '18,24,30,36' -> (18, 24, 30, 36). The final layer is always included."""
+    if ":" in spec:
+        start, stop, step = (int(part) for part in spec.split(":"))
+        layers = list(range(start, stop + 1, step))
+    else:
+        layers = [int(part) for part in spec.split(",") if part.strip()]
+    if FINAL_LAYER not in layers:
+        layers.append(FINAL_LAYER)
+    return tuple(sorted(set(layers)))
+
+
+def discover_layers(cache_dir: Path) -> tuple[int, ...]:
+    """The layers a cache directory holds, from its per-layer statistics files, in ascending order."""
+    layers = []
+    for path in Path(cache_dir).glob("stats_L*.pt"):
+        layers.append(int(path.stem.removeprefix("stats_L")))
+    if not layers:
+        raise FileNotFoundError(f"no stats_L<layer>.pt files in {cache_dir}")
+    return tuple(sorted(layers))
 
 
 class StateCache:

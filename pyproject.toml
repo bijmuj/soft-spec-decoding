@@ -15,7 +15,6 @@ dependencies = [
     "transformers>=5.0",
     "bitsandbytes>=0.50",
     "accelerate>=1.0",
-    "datasets>=5.0",
     "safetensors>=0.8",
     "huggingface_hub>=2.0",
 ]
@@ -29,7 +28,7 @@ include = ["gister*"]
 [tool.ruff]
 line-length = 120
 target-version = "py312"
-extend-exclude = ["legacy", "site", "deck", "tools", "results", "tokens"]
+extend-exclude = ["tools"]
 
 [tool.ruff.lint]
 # pycodestyle, pyflakes, import order, bugbear, pyupgrade, naming, simplify, numpy, pytest style

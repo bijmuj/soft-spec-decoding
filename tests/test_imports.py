@@ -9,6 +9,8 @@ CORE_MODULES = (
     "gister.head",
     "gister.metrics",
     "gister.nn",
+    "gister.selection",
+    "gister.stage1_eval",
     "gister.models.stage1",
     "gister.models.stage2",
     "gister.models.span",
