@@ -109,8 +109,18 @@ The last step is the expensive one: it runs Qwen3-8B (4-bit NF4, ~6 GB VRAM) onc
 Caching everything once is deliberate: the layer-selection experiment must not have its answer chosen by the cache,
 and every arm (the fixed 18/24/30/36 baseline included) then reads from this one directory. It also writes the
 normalization statistics and the LM head, which the autoencoder reads from disk. `--smoke` first if you want a
-two-minute sanity check of the whole chain. Writes are sequential, so the run is bound by disk throughput; it
-prints rows/minute per split.
+two-minute sanity check of the whole chain.
+
+The cache step is batched and threaded, so the GPU is not left idle behind one core:
+
+  --batch 8      answers per forward pass
+  --tokens 4096  padded tokens per forward pass; the LM-head logits (tokens x 151,936) are what cap VRAM, not the
+                 37 hidden states, so at the default the logits cost about 1.2 GB and the states about 1.2 GB
+  --threads      workers doing the fp16 cast, D2H copy, memmap write and float64 statistics reduction (default
+                 min(8, cores)); writes of one forward pass overlap the next forward pass
+
+If the GPU still looks idle, raise `--batch` and `--tokens`; if it OOMs, lower `--tokens` first. It prints rows per
+minute per split, so you can tell whether the new limits are disk-bound or GPU-bound.
 
 Then reproduce the published gate:
 

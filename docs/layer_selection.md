@@ -81,8 +81,10 @@ Decide as follows, after the stage-2 number exists for the best arm:
 - Pre-step, no cache needed: `python scripts/layer_sweep.py` trains a next-8-token probe on every second target
   layer and reports per-layer accuracy and mean accepted run. A cheap prior for which layers should matter.
 - Cache: `python scripts/cache_states.py --name cache` (all 37 layers, ~155 GB, one pass over the training
-  answers). Writes are sequential, so the run is bound by disk throughput. `--layers 0:36:2` halves it to ~80 GB if
-  you want a quick pass first, at the cost of not being able to select odd layers.
+  answers). Answers are batched (8 per forward pass, 4,096 padded tokens, tunable with `--batch`/`--tokens`) and the
+  host side of each write runs on `--threads` workers, so the GPU overlaps the previous batch's memmap writes.
+  `--layers 0:36:2` halves the output to ~80 GB if you want a quick pass first, at the cost of not being able to
+  select odd layers.
 - Training: the published recipe is 8,000 steps at batch 96 with a 512-wide, 4-layer autoencoder, 20M parameters,
   about 13-30 minutes on a single modern GPU at four input layers. All 37 layers is 296 input cells: roughly 10x
   the activation memory and 10x the memmap traffic per step. Start with `--smoke`, then `--batch 32` and raise it
