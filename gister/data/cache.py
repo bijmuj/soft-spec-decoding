@@ -1,5 +1,12 @@
-"""Reading normalized target states from the on-disk caches."""
+"""Reading normalized target states from the on-disk caches.
 
+A cache stores one split's rows for every cached layer, sharded into fixed-size chunk files so no single file has
+to be as large as the split (a 37-layer train split is ~155 GB, one chunk file is `rows_per_chunk x 4,096 x 2`
+bytes). `layout.json` records the chunk size; a cache written before sharding has no layout file and is read from
+its single `_L<layer>.npy` file.
+"""
+
+import json
 from pathlib import Path
 
 import numpy as np
@@ -10,6 +17,8 @@ from torch import Tensor
 
 from gister.data.stats import LayerStats, load_layer_stats
 from gister.target import CACHED_LAYERS, CHUNK_LEN, FINAL_LAYER
+
+LAYOUT_FILE = "layout.json"
 
 
 def parse_layer_spec(spec: str) -> tuple[int, ...]:
@@ -40,6 +49,66 @@ def discover_layers(cache_dir: Path) -> tuple[int, ...]:
     return tuple(sorted(layers))
 
 
+def load_layout(cache_dir: Path) -> dict:
+    """The cache's layout.json, or {} for a single-file cache written before sharding."""
+    path = Path(cache_dir) / LAYOUT_FILE
+    return json.loads(path.read_text()) if path.exists() else {}
+
+
+CHUNK_DIGITS = 4  # zero-padded, so `ls` and glob() order the chunks the same way the index does
+
+
+def chunk_path(cache_dir: Path, split: str, layer: int, index: int, sharded: bool) -> Path:
+    """Where the rows of one chunk of one (split, layer) live."""
+    name = f"{split}_L{layer}_c{index:0{CHUNK_DIGITS}d}.npy" if sharded else f"{split}_L{layer}.npy"
+    return Path(cache_dir) / name
+
+
+class LayerShards:
+    """The rows of one (split, layer), memory-mapped chunk file by chunk file, opened on first use."""
+
+    def __init__(self, cache_dir: Path, split: str, layer: int, rows: int, rows_per_chunk: int | None):
+        self.cache_dir, self.split, self.layer = Path(cache_dir), split, layer
+        self.rows = rows
+        self.sharded = rows_per_chunk is not None
+        self.rows_per_chunk = int(rows_per_chunk) if rows_per_chunk else max(1, rows)
+        self.shards = max(1, -(-rows // self.rows_per_chunk))
+        self._open: dict[int, np.ndarray] = {}
+        self._dim = int(np.load(self.path(0), mmap_mode="r").shape[1])
+
+    @property
+    def dim(self) -> int:
+        return self._dim
+
+    @property
+    def shape(self) -> tuple[int, int]:
+        return self.rows, self._dim
+
+    def path(self, index: int) -> Path:
+        return chunk_path(self.cache_dir, self.split, self.layer, index, self.sharded)
+
+    def shard(self, index: int) -> np.ndarray:
+        if index not in self._open:
+            self._open[index] = np.load(self.path(index), mmap_mode="r")
+        return self._open[index]
+
+    def take(self, rows: np.ndarray) -> np.ndarray:
+        """Rows at the given global indices, any shape, in the order asked for. Reads each chunk's rows in order."""
+        rows = np.asarray(rows)
+        flat = rows.reshape(-1).astype(np.int64)
+        index = np.minimum(flat // self.rows_per_chunk, self.shards - 1)
+        offset = flat - index * self.rows_per_chunk
+        out = np.empty((len(flat), self._dim), np.float16)
+        for shard in np.unique(index):
+            mine = np.nonzero(index == shard)[0]
+            offsets = offset[mine]
+            order = np.argsort(offsets)  # sequential reads inside a chunk file
+            block = np.empty((len(mine), self._dim), np.float16)
+            block[order] = np.take(self.shard(int(shard)), offsets[order], axis=0)
+            out[mine] = block
+        return out.reshape(*rows.shape, self._dim)
+
+
 class StateCache:
     """One split of one cache directory. States are memory-mapped and normalized on read.
 
@@ -55,7 +124,13 @@ class StateCache:
         self.answer_id: Int[np.ndarray, " rows"] = meta["seq"]
         self.top1: Int[np.ndarray, " rows"] = meta["top1"].astype(np.int64)
         self.layers = tuple(layers)
-        self.states = {layer: np.load(cache_dir / f"{split}_L{layer}.npy", mmap_mode="r") for layer in layers}
+        layout = load_layout(cache_dir)
+        rows_per_chunk = layout.get("rows_per_chunk")
+        if rows_per_chunk is not None and rows_per_chunk <= 0:
+            raise ValueError(f"{cache_dir}: layout.json has an invalid rows_per_chunk ({rows_per_chunk})")
+        self.shards: dict[int, LayerShards] = {
+            layer: LayerShards(cache_dir, split, layer, len(self.answer_id), rows_per_chunk) for layer in layers
+        }
         stats_dir = Path(stats_dir) if stats_dir is not None else cache_dir
         self.stats: dict[int, LayerStats] = {layer: load_layer_stats(stats_dir, layer) for layer in layers}
 
@@ -63,11 +138,8 @@ class StateCache:
         return len(self.answer_id)
 
     def read(self, rows: np.ndarray, layer: int) -> Float[Tensor, "*rows dim"]:
-        """Normalized states of `layer` at the given rows (any shape). Reads in sorted order for the memmap."""
-        flat = np.asarray(rows).reshape(-1)
-        order = np.argsort(flat)
-        buffer = np.empty((len(flat), self.states[layer].shape[1]), np.float16)
-        buffer[order] = self.states[layer][flat[order]]
+        """Normalized states of `layer` at the given rows (any shape)."""
+        buffer = self.shards[layer].take(rows)
         return self.stats[layer].normalize(torch.from_numpy(buffer)).view(*np.shape(rows), -1)
 
     def chunk_starts(self, length: int = CHUNK_LEN) -> Int[np.ndarray, " starts"]:

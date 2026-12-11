@@ -1,11 +1,14 @@
 """The batching, padding and host-side write helpers of scripts/cache_states.py, on CPU."""
 
 import importlib.util
+import json
 from pathlib import Path
 
 import numpy as np
 import pytest
 import torch
+
+from gister.data.cache import LAYOUT_FILE, StateCache
 
 ROOT = Path(__file__).resolve().parent.parent
 SPEC = importlib.util.spec_from_file_location("cache_states", ROOT / "scripts" / "cache_states.py")
@@ -116,9 +119,16 @@ def cpu_device(monkeypatch):
     )
 
 
+def cached_rows(directory, split, layer):
+    """Every chunk file of one (split, layer), concatenated in chunk order."""
+    files = sorted(Path(directory).glob(f"{split}_L{layer}_c*.npy"))
+    return np.concatenate([np.load(file) for file in files])
+
+
 def test_cache_split_batches_threads_and_writes_what_the_target_produced(cpu_device, tmp_path):
-    """End to end on CPU: batching, padded forward, threaded write, statistics and metadata."""
-    config = cache_states.CacheConfig(name="t", batch=2, tokens=64, threads=4)
+    """End to end on CPU: batching, padded forward, sharded threaded write, statistics and metadata."""
+    config = cache_states.CacheConfig(name="t", batch=2, tokens=64, threads=4, rows_per_chunk=5)
+    (tmp_path / LAYOUT_FILE).write_text(json.dumps({"rows_per_chunk": 5}))
     statistics = cache_states.cache_split(FakeTarget(), "train", ITEMS, LAYERS, tmp_path, DIM, config)
 
     total = sum(len(item["resp"]) for item in ITEMS)
@@ -126,8 +136,10 @@ def test_cache_split_batches_threads_and_writes_what_the_target_produced(cpu_dev
     assert meta["seq"].tolist() == [0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 2, 2]
     assert meta["next"].tolist()[:4] == [6, 7, 8, 9]
 
+    assert len(list(tmp_path.glob("train_L0_c*.npy"))) == 3  # 12 rows in chunks of 5
+    assert np.load(tmp_path / "train_L0_c0002.npy").shape == (2, DIM)
     for layer in LAYERS:
-        cached = np.load(tmp_path / f"train_L{layer}.npy")
+        cached = cached_rows(tmp_path, "train", layer)
         assert cached.shape == (total, DIM)
         assert cached.dtype == np.float16
         expected, seen = [], {}
@@ -173,7 +185,7 @@ def expected_rows(items, meta, layer):
 
 
 def test_interrupted_run_resumes_instead_of_starting_over(cpu_device, tmp_path):
-    config = cache_states.CacheConfig(name="t", batch=2, tokens=64, threads=2)
+    config = cache_states.CacheConfig(name="t", batch=2, tokens=64, threads=2, rows_per_chunk=5)
     with pytest.raises(RuntimeError):
         cache_states.cache_split(CountingTarget(fail_on=2), "train", ITEMS, LAYERS, tmp_path, DIM, config, 1)
     assert (tmp_path / "train_progress.json").exists()
@@ -184,16 +196,16 @@ def test_interrupted_run_resumes_instead_of_starting_over(cpu_device, tmp_path):
     meta = np.load(tmp_path / "train_meta.npz")
     assert meta["seq"].tolist() == [0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 2, 2]
     for layer in LAYERS:
-        assert np.array_equal(np.load(tmp_path / f"train_L{layer}.npy"), expected_rows(ITEMS, meta, layer))
+        assert np.array_equal(cached_rows(tmp_path, "train", layer), expected_rows(ITEMS, meta, layer))
     reference = expected_rows(ITEMS, meta, LAYERS[0]).astype(np.float64)
     assert np.allclose(statistics[LAYERS[0]]["mean"], reference.mean(0), atol=1e-4)
 
 
 def test_a_different_batch_setting_does_not_resume(cpu_device, tmp_path):
-    first = cache_states.CacheConfig(name="t", batch=2, tokens=64, threads=2)
+    first = cache_states.CacheConfig(name="t", batch=2, tokens=64, threads=2, rows_per_chunk=5)
     with pytest.raises(RuntimeError):
         cache_states.cache_split(CountingTarget(fail_on=2), "train", ITEMS, LAYERS, tmp_path, DIM, first, 1)
-    other = cache_states.CacheConfig(name="t", batch=3, tokens=64, threads=2)
+    other = cache_states.CacheConfig(name="t", batch=3, tokens=64, threads=2, rows_per_chunk=5)
     fresh = CountingTarget()
     cache_states.cache_split(fresh, "train", ITEMS, LAYERS, tmp_path, DIM, other, 1)
     assert fresh.calls == 1  # 3 answers fit in one batch at --batch 3, so nothing was resumed
@@ -202,10 +214,32 @@ def test_a_different_batch_setting_does_not_resume(cpu_device, tmp_path):
 
 
 def test_no_resume_flag_starts_over(cpu_device, tmp_path):
-    first = cache_states.CacheConfig(name="t", batch=2, tokens=64, threads=2)
+    first = cache_states.CacheConfig(name="t", batch=2, tokens=64, threads=2, rows_per_chunk=5)
     with pytest.raises(RuntimeError):
         cache_states.cache_split(CountingTarget(fail_on=2), "train", ITEMS, LAYERS, tmp_path, DIM, first, 1)
     fresh = CountingTarget()
-    config = cache_states.CacheConfig(name="t", batch=2, tokens=64, threads=2, resume=False)
+    config = cache_states.CacheConfig(name="t", batch=2, tokens=64, threads=2, resume=False, rows_per_chunk=5)
     cache_states.cache_split(fresh, "train", ITEMS, LAYERS, tmp_path, DIM, config, 1)
     assert fresh.calls == 2
+
+
+def test_piece_ranges_split_writes_at_chunk_boundaries():
+    assert cache_states.piece_ranges(0, 4, 10) == [(0, 0, 0, 4)]
+    assert cache_states.piece_ranges(8, 4, 10) == [(0, 8, 0, 2), (1, 0, 2, 4)]
+    assert cache_states.piece_ranges(9, 12, 10) == [(0, 9, 0, 1), (1, 0, 1, 11), (2, 0, 11, 12)]
+
+
+def test_sharded_rows_read_back_through_the_library(cpu_device, tmp_path):
+    config = cache_states.CacheConfig(name="t", batch=2, tokens=64, threads=2, rows_per_chunk=5)
+    statistics = cache_states.cache_split(FakeTarget(), "train", ITEMS, LAYERS, tmp_path, DIM, config)
+    for layer, values in statistics.items():
+        torch.save({key: torch.from_numpy(value) for key, value in values.items()}, tmp_path / f"stats_L{layer}.pt")
+    (tmp_path / LAYOUT_FILE).write_text(json.dumps({"rows_per_chunk": 5}))
+
+    cache = StateCache(tmp_path, "train", LAYERS)
+    rows = np.array([0, 4, 5, 11, 3])  # crosses chunk 0 -> 1 and is out of order
+    got = cache.read(rows, LAYERS[0])
+    expected = expected_rows(ITEMS, np.load(tmp_path / "train_meta.npz"), LAYERS[0])[rows]
+    reference = cache.stats[LAYERS[0]].normalize(torch.from_numpy(expected.astype(np.float32)))
+    assert torch.allclose(got, reference, atol=1e-5)
+    assert cache.chunk(np.array([0]), 8).shape == (1, len(LAYERS) * 8, DIM)

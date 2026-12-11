@@ -3,7 +3,8 @@
 For each answer position p whose state predicts token p+1 (from the last prompt position to the second-last response
 token) this stores the hidden state after each layer in `--layers` as an fp16 row:
 
-    data/<name>/<split>_L<layer>.npy   (rows, 4096)
+    data/<name>/<split>_L<layer>_c<chunk>.npy   (rows_per_chunk, 4096) fp16, one file per chunk
+    data/<name>/layout.json            {"rows_per_chunk", "state_dim", "layers"}; the reader chunks the same way
     data/<name>/<split>_meta.npz       seq, next, top1, margin per row
     data/<name>/stats_L<layer>.pt      mean, std, max |x| over the train split
     data/<name>/lm_head.pt             the target's LM-head weight, bf16
@@ -21,6 +22,10 @@ at most `--tokens` padded tokens - the LM-head logits, not the states, set the V
 host side runs on a pool of `--threads` workers: the fp16 cast, the D2H copy, the memmap write and the float64
 statistics reduction. Two batches of layers deep, the writes of one forward pass overlap the next forward pass. The
 cast happens on the GPU; converting to float32 on the host was what pegged a core.
+
+Every layer is written as fixed-size chunk files (`--rows-per-chunk`, default 65,536 rows = 512 MB per file at
+4,096 dims), so no single file has to be as large as a split: a 37-layer train split is ~155 GB across
+8 chunks x 37 layers. Chunk files are created when a write first reaches them, never pre-allocated.
 
 Cost: about 4.2 GB per layer for the 512k train positions, so all 37 layers is about 155 GB and a stride-2 subset
 (19 layers) is about 80 GB. Keep caches on the scratch filesystem (GISTER_ROOT), never in the repo. `--smoke` runs
@@ -43,12 +48,13 @@ import os
 import time
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from dataclasses import dataclass
+from pathlib import Path
 
 import numpy as np
 import torch
 
 from gister.config import git_state, option, parse_config
-from gister.data.cache import parse_layer_spec
+from gister.data.cache import LAYOUT_FILE, chunk_path, parse_layer_spec
 from gister.data.tokens import load_token_items
 from gister.paths import DATA, RESULTS, ensure_output_dirs
 from gister.target import FINAL_LAYER
@@ -81,6 +87,9 @@ class CacheConfig:
         min(8, os.cpu_count() or 4), "workers doing the fp16 cast, copy, memmap write and statistics reduction"
     )
     resume: bool = option(True, "resume the train split from its last checkpointed batch instead of starting over")
+    rows_per_chunk: int = option(
+        65536, "rows per chunk file; 65,536 rows is 512 MB per layer file at 4,096 dims"
+    )
 
 
 def parse_layers(spec: str) -> tuple[int, ...]:
@@ -139,6 +148,57 @@ def padded_ids(seqs: list[dict]) -> tuple[torch.Tensor, torch.Tensor]:
     return ids, mask
 
 
+def piece_ranges(row: int, count: int, rows_per_chunk: int) -> list[tuple[int, int, int, int]]:
+    """Split global rows [row, row+count) by chunk file: [(chunk, first row in the file, from, to)].
+
+    `from` and `to` index the batch's own (count, dim) array, so a write that crosses a chunk boundary becomes two
+    writes into two files without copying rows twice.
+    """
+    pieces, first = [], 0
+    while first < count:
+        absolute = row + first
+        index = absolute // rows_per_chunk
+        local = absolute - index * rows_per_chunk
+        take = min(count - first, rows_per_chunk - local)
+        pieces.append((index, local, first, first + take))
+        first += take
+    return pieces
+
+
+class ShardWriter:
+    """The chunk files of one (split, layer): opened on the first write that reaches them."""
+
+    def __init__(self, out: Path, split: str, layer: int, total_rows: int, rows_per_chunk: int, state_dim: int):
+        self.out, self.split, self.layer = Path(out), split, layer
+        self.total_rows, self.rows_per_chunk, self.state_dim = total_rows, rows_per_chunk, state_dim
+        self.shards = max(1, -(-total_rows // rows_per_chunk))
+        self.open: dict[int, np.ndarray] = {}
+
+    def file(self, index: int) -> Path:
+        return chunk_path(self.out, self.split, self.layer, index, sharded=True)
+
+    def shard(self, index: int) -> np.ndarray:
+        """The memory map for chunk `index`, created now if this is the first write that needs it."""
+        if index not in self.open:
+            rows = min(self.rows_per_chunk, self.total_rows - index * self.rows_per_chunk)
+            path = self.file(index)
+            existing = path.exists() and np.load(path, mmap_mode="r").shape == (rows, self.state_dim)
+            self.open[index] = np.lib.format.open_memmap(
+                path, "r+" if existing else "w+", np.float16, (rows, self.state_dim)
+            )
+        return self.open[index]
+
+    def delete(self) -> None:
+        """Remove every chunk file this writer owns, so a fresh run cannot mix with an older one."""
+        for path in self.out.glob(f"{self.split}_L{self.layer}_c*.npy"):
+            path.unlink(missing_ok=True)
+        (self.out / f"{self.split}_L{self.layer}.npy").unlink(missing_ok=True)  # pre-sharding layout
+
+    def flush(self) -> None:
+        for array in self.open.values():
+            array.flush()
+
+
 def write_layer(
     layer: int, destination, row: int, values: torch.Tensor, reduce: bool
 ) -> tuple[int, int, np.ndarray, np.ndarray, np.ndarray] | tuple[int, int]:
@@ -170,7 +230,9 @@ def drain(pending: list[Future], stats: dict[int, list[np.ndarray]] | None) -> l
     return list(not_done)
 
 
-def forward_batch(target, layers, states, meta, row, stats, pending, pool, depth, seqs, answer_ids, checked) -> int:
+def forward_batch(
+    target, layers, stores, rows_per_chunk, meta, row, stats, pending, pool, depth, seqs, answer_ids, checked
+) -> int:
     """One forward pass over a batch, then the threaded write of every layer. Returns the rows written.
 
     `pending` is owned by the caller and carries unfinished writes across batches, so a forward pass overlaps the
@@ -189,12 +251,19 @@ def forward_batch(target, layers, states, meta, row, stats, pending, pool, depth
     )
 
     if not checked[0]:
+        # Compare the way the model computes: bf16 matmul, relative tolerance. An fp32 matmul differs from the
+        # model's bf16 accumulation by ~1% of the logit scale even when the row is the right one.
         probes = position_index[:HEAD_CHECK]
-        rows = hidden[FINAL_LAYER][batch_index[:HEAD_CHECK], probes].float()
-        expected = rows @ target.lm_head.weight.float().T
-        error = (expected - logits[batch_index[:HEAD_CHECK], probes].float()).abs().max()
-        if error > 1e-2:
-            raise SystemExit(f"hidden_states[{FINAL_LAYER}] is not the head input (max error {error:.3f})")
+        rows = hidden[FINAL_LAYER][batch_index[:HEAD_CHECK], probes].to(torch.bfloat16)
+        expected = (rows @ target.lm_head.weight.to(torch.bfloat16).T).float()
+        found = logits[batch_index[:HEAD_CHECK], probes].float()
+        relative = (expected - found).abs().max() / found.abs().max().clamp_min(1.0)
+        agree = bool((expected.argmax(-1) == found.argmax(-1)).all())
+        if relative > 0.02 or not agree:
+            raise SystemExit(
+                f"hidden_states[{FINAL_LAYER}] is not the head input "
+                f"(relative error {relative:.4f}, top-1 agreement {agree})"
+            )
         checked[0] = True
 
     offset = 0
@@ -210,12 +279,15 @@ def forward_batch(target, layers, states, meta, row, stats, pending, pool, depth
             )
         offset += count
 
+    written = int(counts.sum())
     for layer in layers:
         values = hidden[layer][batch_index, position_index]
-        pending.append(pool.submit(write_layer, layer, states[layer], row, values, stats is not None))
-        while len(pending) >= depth:  # bounded: at most `depth` batches of states in flight on the GPU
-            pending[:] = drain(pending, stats)
-    return int(counts.sum())
+        for shard, local, first, last in piece_ranges(row, written, rows_per_chunk):
+            destination = stores[layer].shard(shard)
+            pending.append(pool.submit(write_layer, layer, destination, local, values[first:last], stats is not None))
+            while len(pending) >= depth:  # bounded: at most `depth` batches of states in flight on the GPU
+                pending[:] = drain(pending, stats)
+    return written
 
 
 def fingerprint(name: str, layers, state_dim: int, total_rows: int, lengths: list[int], config) -> str:
@@ -229,6 +301,7 @@ def fingerprint(name: str, layers, state_dim: int, total_rows: int, lengths: lis
             "lengths": hashlib.sha1(repr(lengths).encode()).hexdigest(),
             "tokens": config.tokens,
             "batch": config.batch,
+            "rows_per_chunk": config.rows_per_chunk,
         },
         sort_keys=True,
     )
@@ -259,7 +332,7 @@ def save_checkpoint(out, name: str, layers, stamp, batches, row, stats, meta) ->
     os.replace(temporary, path)
 
 
-def load_checkpoint(out, name: str, stamp: str, layers, total_rows: int, state_dim: int, stats, meta):
+def load_checkpoint(out, name: str, stamp: str, layers, total_rows: int, state_dim: int, config, stats, meta):
     """(batches done, rows done) from a matching checkpoint, or (0, 0) to start over."""
     path, checkpoint = out / f"{name}_progress.json", out / f"{name}_checkpoint.npz"
     if not path.exists() or not checkpoint.exists():
@@ -268,9 +341,11 @@ def load_checkpoint(out, name: str, stamp: str, layers, total_rows: int, state_d
     if saved.get("fingerprint") != stamp:
         print(f"  {name}: existing rows were cached with different settings, starting over", flush=True)
         return 0, 0
+    rows_per_chunk = config.rows_per_chunk
     for layer in layers:
-        file = out / f"{name}_L{layer}.npy"
-        if not file.exists() or np.load(file, mmap_mode="r").shape != (total_rows, state_dim):
+        file = chunk_path(out, name, layer, 0, sharded=True)
+        expected = (min(rows_per_chunk, total_rows), state_dim)
+        if not file.exists() or np.load(file, mmap_mode="r").shape != expected:
             print(f"  {name}: {file.name} is missing or the wrong shape, starting over", flush=True)
             return 0, 0
     arrays = np.load(checkpoint)
@@ -314,18 +389,17 @@ def cache_split(target, name, items, layers, out, state_dim, config, progress_ev
     stamp = fingerprint(name, layers, state_dim, total_rows, lengths, config)
     done, row = (0, 0)
     if reduce and config.resume:
-        done, row = load_checkpoint(out, name, stamp, layers, total_rows, state_dim, stats, meta)
+        done, row = load_checkpoint(out, name, stamp, layers, total_rows, state_dim, config, stats, meta)
         if done:
             print(f"  {name}: resuming after batch {done}/{len(batches)} ({row}/{total_rows} rows)", flush=True)
     elif reduce:
         for sidecar in (out / f"{name}_progress.json", out / f"{name}_checkpoint.npz"):
             sidecar.unlink(missing_ok=True)
-    states = {
-        layer: np.lib.format.open_memmap(
-            out / f"{name}_L{layer}.npy", "r+" if done else "w+", np.float16, (total_rows, state_dim)
-        )
-        for layer in layers
-    }
+    rows_per_chunk = config.rows_per_chunk
+    stores = {layer: ShardWriter(out, name, layer, total_rows, rows_per_chunk, state_dim) for layer in layers}
+    if not done:
+        for store in stores.values():
+            store.delete()
     checked, started, start_row = [False], time.time(), row
     pending: list[Future] = []
     pool = ThreadPoolExecutor(max_workers=config.threads)
@@ -335,7 +409,8 @@ def cache_split(target, name, items, layers, out, state_dim, config, progress_ev
             row += forward_batch(
                 target,
                 layers,
-                states,
+                stores,
+                rows_per_chunk,
                 meta,
                 row,
                 stats,
@@ -349,8 +424,8 @@ def cache_split(target, name, items, layers, out, state_dim, config, progress_ev
             if reduce and (number + 1) % progress_every == 0:
                 while pending:  # a checkpoint must describe finished rows only
                     pending[:] = drain(pending, stats)
-                for layer in layers:
-                    states[layer].flush()
+                for store in stores.values():
+                    store.flush()
                 save_checkpoint(out, name, layers, stamp, number + 1, row, stats, meta)
             if number % LOG_EVERY == 0 or number == len(batches) - 1:
                 minutes = (time.time() - started) / 60
@@ -364,8 +439,8 @@ def cache_split(target, name, items, layers, out, state_dim, config, progress_ev
             pending[:] = drain(pending, stats)
     finally:
         pool.shutdown(wait=True)
-    for layer in layers:
-        states[layer].flush()
+    for store in stores.values():
+        store.flush()
     np.savez(out / f"{name}_meta.npz", **meta)
     if not reduce:
         return {}
@@ -380,13 +455,21 @@ def cache_split(target, name, items, layers, out, state_dim, config, progress_ev
 
 
 def main(config: CacheConfig) -> None:
+    if config.rows_per_chunk <= 0:
+        raise SystemExit(f"--rows-per-chunk must be positive, got {config.rows_per_chunk}")
     layers = parse_layers(config.layers)
     out = DATA / (config.name + ("_smoke" if config.smoke else ""))
     out.mkdir(parents=True, exist_ok=True)
     target = load_target()
     state_dim = target.lm_head.weight.shape[1]
     torch.save(target.lm_head.weight.detach().to(torch.bfloat16).cpu(), out / "lm_head.pt")
-    print(f"layers {len(layers)}  state_dim {state_dim}  threads {config.threads}  output {out}", flush=True)
+    layout = {"format": 2, "rows_per_chunk": config.rows_per_chunk, "state_dim": state_dim, "layers": list(layers)}
+    (out / LAYOUT_FILE).write_text(json.dumps(layout, indent=1))
+    print(
+        f"layers {len(layers)}  state_dim {state_dim}  threads {config.threads}  "
+        f"rows/chunk {config.rows_per_chunk}  output {out}",
+        flush=True,
+    )
     stats, size = {}, 0
     for name, items in splits(config).items():
         statistics = cache_split(target, name, items, layers, out, state_dim, config)

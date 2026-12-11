@@ -18,7 +18,7 @@ DFlash's fixed set.
 | `gister/selection.py` | `LayerSelector`: the small MLP that gates all 37 layers, plus its L1 penalty and reporting |
 | `gister/models/stage2.py` | `NextChunkPredictor`: the current chunk (and its latent) -> the next chunk's latent |
 | `gister/models/span.py` | the long-span variant: a gist over 32 chunks and a decoder that drafts a 256-token span |
-| `gister/data/` | memory-mapped state caches, normalization statistics, chunk rounds, tokenized answers |
+| `gister/data/` | memory-mapped chunked state caches, normalization statistics, rounds, tokenized answers |
 | `gister/target.py` | the target's constants: Qwen3-8B, cached layers, chunk length |
 | `scripts/cache_states.py` | builds the state cache at every layer, 0..36 (the expensive, one-time step) |
 | `scripts/train_stage1.py` | trains the autoencoder, with `--layer-gate` for the selection experiment |

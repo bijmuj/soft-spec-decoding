@@ -122,6 +122,12 @@ The cache step is batched and threaded, so the GPU is not left idle behind one c
 If the GPU still looks idle, raise `--batch` and `--tokens`; if it OOMs, lower `--tokens` first. It prints rows per
 minute per split, so you can tell whether the new limits are disk-bound or GPU-bound.
 
+Each layer is written as `data/<name>/<split>_L<layer>_c0000.npy`, `_c0001.npy`, ... and `layout.json` records
+`rows_per_chunk` so the reader chunks the same way. Nothing is pre-allocated: a chunk file is created when a write
+first reaches it, so a killed run leaves only the chunks it actually filled. Choose the chunk size for your
+filesystem's file-size limits, not for memory - rows are streamed either way, and neither the writer nor the reader
+ever holds a whole split in RAM. Indices are zero-padded, so `ls` and glob order match.
+
 Interrupting is safe. The train split is checkpointed every 25 batches to `data/<name>/train_progress.json` plus
 `train_checkpoint.npz` (the row count, the partial statistics and the metadata written so far), and re-running the
 same command continues from the last checkpoint instead of rewriting the whole cache. A checkpoint is only resumed
@@ -143,7 +149,8 @@ python scripts/eval_stage1.py --name gist_hf_z2048     # 99.4 / 99.0 / 97.3% top
 | uv wheel cache | 3-6 GB | safe to delete between setups |
 | Qwen3-8B in the HF hub | ~16 GB | one download per machine |
 | state cache, per layer | 4.2 GB | 512,380 rows x 4,096 dims x fp16 |
-| state cache, all 37 layers | ~155 GB | the default, and the only cache the experiment needs |
+| state cache file | 512 MB | 65,536 rows per chunk file (`--rows-per-chunk`), never one huge file |
+| state cache, all 37 layers | ~155 GB | 8 chunks x 37 layers, the only cache the experiment needs |
 | state cache, `18,24,30,36` | ~17 GB | only if you deliberately cache a subset |
 | autoencoder checkpoint | 130 MB | ~20M parameters |
 | encoded chunk latents (`zcache`) | ~8 GB per 2M rows | written by `train_stage2.py` on first use |
