@@ -122,6 +122,12 @@ The cache step is batched and threaded, so the GPU is not left idle behind one c
 If the GPU still looks idle, raise `--batch` and `--tokens`; if it OOMs, lower `--tokens` first. It prints rows per
 minute per split, so you can tell whether the new limits are disk-bound or GPU-bound.
 
+Interrupting is safe. The train split is checkpointed every 25 batches to `data/<name>/train_progress.json` plus
+`train_checkpoint.npz` (the row count, the partial statistics and the metadata written so far), and re-running the
+same command continues from the last checkpoint instead of rewriting the whole cache. A checkpoint is only resumed
+into the same settings and corpus - change `--layers`, `--batch`, `--tokens` or the token files and it starts over,
+with a printed note. `--no-resume` forces a fresh start. The two files are deleted once the split completes.
+
 Then reproduce the published gate:
 
 ```bash

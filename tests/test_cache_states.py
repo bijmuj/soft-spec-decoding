@@ -4,6 +4,7 @@ import importlib.util
 from pathlib import Path
 
 import numpy as np
+import pytest
 import torch
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -94,8 +95,16 @@ class FakeTarget:
         return Output(hidden, hidden[36].float() @ self.lm_head.weight.T)
 
 
-def test_cache_split_batches_threads_and_writes_what_the_target_produced(monkeypatch, tmp_path):
-    """End to end on CPU, with the two device moves stubbed: batching, padded forward, threaded write, stats."""
+ITEMS = [
+    {"prompt": [3, 4, 5], "resp": [6, 7, 8, 9]},
+    {"prompt": [2], "resp": [1, 2, 3, 4, 5, 6]},
+    {"prompt": [7, 8], "resp": [9, 10]},
+]
+
+
+@pytest.fixture
+def cpu_device(monkeypatch):
+    """Run the CUDA-shaped cache loop on CPU: the two device moves are the only thing stubbed."""
     monkeypatch.setattr(torch.Tensor, "cuda", lambda self, *args, **kwargs: self)
     as_tensor = torch.as_tensor
     monkeypatch.setattr(
@@ -105,15 +114,14 @@ def test_cache_split_batches_threads_and_writes_what_the_target_produced(monkeyp
             data, *[a for a in args if a != "cuda"], **{k: v for k, v in kwargs.items() if k != "device"}
         ),
     )
-    items = [
-        {"prompt": [3, 4, 5], "resp": [6, 7, 8, 9]},
-        {"prompt": [2], "resp": [1, 2, 3, 4, 5, 6]},
-        {"prompt": [7, 8], "resp": [9, 10]},
-    ]
-    config = cache_states.CacheConfig(name="t", batch=2, tokens=64, threads=4)
-    statistics = cache_states.cache_split(FakeTarget(), "train", items, LAYERS, tmp_path, DIM, config)
 
-    total = sum(len(item["resp"]) for item in items)
+
+def test_cache_split_batches_threads_and_writes_what_the_target_produced(cpu_device, tmp_path):
+    """End to end on CPU: batching, padded forward, threaded write, statistics and metadata."""
+    config = cache_states.CacheConfig(name="t", batch=2, tokens=64, threads=4)
+    statistics = cache_states.cache_split(FakeTarget(), "train", ITEMS, LAYERS, tmp_path, DIM, config)
+
+    total = sum(len(item["resp"]) for item in ITEMS)
     meta = np.load(tmp_path / "train_meta.npz")
     assert meta["seq"].tolist() == [0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 2, 2]
     assert meta["next"].tolist()[:4] == [6, 7, 8, 9]
@@ -126,7 +134,7 @@ def test_cache_split_batches_threads_and_writes_what_the_target_produced(monkeyp
         for answer in meta["seq"]:
             offset = seen.get(int(answer), 0)
             seen[int(answer)] = offset + 1
-            item = items[int(answer)]
+            item = ITEMS[int(answer)]
             position = len(item["prompt"]) - 1 + offset
             token = item["prompt"][position] if offset == 0 else item["resp"][offset - 1]
             expected.append(state(layer, position, token).to(torch.bfloat16).float().numpy())
@@ -136,3 +144,68 @@ def test_cache_split_batches_threads_and_writes_what_the_target_produced(monkeyp
         assert np.allclose(statistics[layer]["mean"], reference.mean(0), atol=1e-4)
         assert np.allclose(statistics[layer]["std"], reference.std(0), atol=1e-4)
         assert np.allclose(statistics[layer]["maxabs"], np.abs(reference).max(0), atol=1e-4)
+
+
+class CountingTarget(FakeTarget):
+    """Counts forward passes and can fail one of them, to stand in for a run that gets killed."""
+
+    def __init__(self, fail_on: int | None = None):
+        super().__init__()
+        self.calls, self.fail_on = 0, fail_on
+
+    def __call__(self, ids, **kwargs):
+        self.calls += 1
+        if self.calls == self.fail_on:
+            raise RuntimeError("killed mid-run")
+        return super().__call__(ids, **kwargs)
+
+
+def expected_rows(items, meta, layer):
+    rows, seen = [], {}
+    for answer in meta["seq"]:
+        offset = seen.get(int(answer), 0)
+        seen[int(answer)] = offset + 1
+        item = items[int(answer)]
+        position = len(item["prompt"]) - 1 + offset
+        token = item["prompt"][position] if offset == 0 else item["resp"][offset - 1]
+        rows.append(state(layer, position, token).to(torch.bfloat16).float().numpy())
+    return np.stack(rows).astype(np.float16)
+
+
+def test_interrupted_run_resumes_instead_of_starting_over(cpu_device, tmp_path):
+    config = cache_states.CacheConfig(name="t", batch=2, tokens=64, threads=2)
+    with pytest.raises(RuntimeError):
+        cache_states.cache_split(CountingTarget(fail_on=2), "train", ITEMS, LAYERS, tmp_path, DIM, config, 1)
+    assert (tmp_path / "train_progress.json").exists()
+
+    resumed = CountingTarget()
+    statistics = cache_states.cache_split(resumed, "train", ITEMS, LAYERS, tmp_path, DIM, config, 1)
+    assert resumed.calls == 1  # the first batch was already on disk
+    meta = np.load(tmp_path / "train_meta.npz")
+    assert meta["seq"].tolist() == [0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 2, 2]
+    for layer in LAYERS:
+        assert np.array_equal(np.load(tmp_path / f"train_L{layer}.npy"), expected_rows(ITEMS, meta, layer))
+    reference = expected_rows(ITEMS, meta, LAYERS[0]).astype(np.float64)
+    assert np.allclose(statistics[LAYERS[0]]["mean"], reference.mean(0), atol=1e-4)
+
+
+def test_a_different_batch_setting_does_not_resume(cpu_device, tmp_path):
+    first = cache_states.CacheConfig(name="t", batch=2, tokens=64, threads=2)
+    with pytest.raises(RuntimeError):
+        cache_states.cache_split(CountingTarget(fail_on=2), "train", ITEMS, LAYERS, tmp_path, DIM, first, 1)
+    other = cache_states.CacheConfig(name="t", batch=3, tokens=64, threads=2)
+    fresh = CountingTarget()
+    cache_states.cache_split(fresh, "train", ITEMS, LAYERS, tmp_path, DIM, other, 1)
+    assert fresh.calls == 1  # 3 answers fit in one batch at --batch 3, so nothing was resumed
+    meta = np.load(tmp_path / "train_meta.npz")
+    assert sorted(meta["seq"].tolist()) == [0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 2, 2]
+
+
+def test_no_resume_flag_starts_over(cpu_device, tmp_path):
+    first = cache_states.CacheConfig(name="t", batch=2, tokens=64, threads=2)
+    with pytest.raises(RuntimeError):
+        cache_states.cache_split(CountingTarget(fail_on=2), "train", ITEMS, LAYERS, tmp_path, DIM, first, 1)
+    fresh = CountingTarget()
+    config = cache_states.CacheConfig(name="t", batch=2, tokens=64, threads=2, resume=False)
+    cache_states.cache_split(fresh, "train", ITEMS, LAYERS, tmp_path, DIM, config, 1)
+    assert fresh.calls == 2

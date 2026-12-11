@@ -26,6 +26,10 @@ Cost: about 4.2 GB per layer for the 512k train positions, so all 37 layers is a
 (19 layers) is about 80 GB. Keep caches on the scratch filesystem (GISTER_ROOT), never in the repo. `--smoke` runs
 two answers per split into <name>_smoke.
 
+An interrupted run resumes: the train split is checkpointed every 25 batches (row count, partial statistics and the
+metadata written so far), and a re-run continues from the last checkpoint as long as the settings and corpus are
+unchanged. `--no-resume` starts over.
+
 Run:    python scripts/cache_states.py --name cache                 # every layer, ~155 GB
         python scripts/cache_states.py --name cache --layers 0:36:2 # half the layers, ~80 GB, for a quick pass
         python scripts/cache_states.py --smoke                      # 2 answers/split, ~2 min, into cache_smoke
@@ -33,6 +37,7 @@ Output: data/<name>/..., results/<name>_cache.json
 """
 
 import dataclasses
+import hashlib
 import json
 import os
 import time
@@ -52,6 +57,7 @@ from gister.target_model import load_target
 DEV_SPLITS = ("dev_math", "dev_code", "dev_chat")
 TRAIN_ITEMS = ("q3_train", "q3_train_more")
 LOG_EVERY = 25
+PROGRESS_EVERY = 25
 LOGIT_CHUNK = 128
 HEAD_CHECK = 4  # positions used for the one-time check that hidden_states[36] is what the LM head reads
 
@@ -74,6 +80,7 @@ class CacheConfig:
     threads: int = option(
         min(8, os.cpu_count() or 4), "workers doing the fp16 cast, copy, memmap write and statistics reduction"
     )
+    resume: bool = option(True, "resume the train split from its last checkpointed batch instead of starting over")
 
 
 def parse_layers(spec: str) -> tuple[int, ...]:
@@ -211,13 +218,79 @@ def forward_batch(target, layers, states, meta, row, stats, pending, pool, depth
     return int(counts.sum())
 
 
-def cache_split(target, name, items, layers, out, state_dim, config) -> dict:
-    """Cache one split. Returns per-dimension statistics when the split is train, else {}."""
-    total_rows = sum(len(item["resp"]) for item in items)
-    states = {
-        layer: np.lib.format.open_memmap(out / f"{name}_L{layer}.npy", "w+", np.float16, (total_rows, state_dim))
-        for layer in layers
+def fingerprint(name: str, layers, state_dim: int, total_rows: int, lengths: list[int], config) -> str:
+    """Identifies a cache build, so a checkpoint from different settings is never resumed into."""
+    payload = json.dumps(
+        {
+            "name": name,
+            "layers": list(layers),
+            "state_dim": state_dim,
+            "rows": total_rows,
+            "lengths": hashlib.sha1(repr(lengths).encode()).hexdigest(),
+            "tokens": config.tokens,
+            "batch": config.batch,
+        },
+        sort_keys=True,
+    )
+    return hashlib.sha1(payload.encode()).hexdigest()[:16]
+
+
+def save_checkpoint(out, name: str, layers, stamp, batches, row, stats, meta) -> None:
+    """Record progress after a batch boundary: row count, partial statistics and the metadata written so far.
+
+    The JSON is replaced atomically, so a kill during the write cannot leave a half-written checkpoint. The `.npz`
+    is small (a few MB): per-layer float64 statistics plus the metadata slice for the rows already on disk.
+    """
+    payload = {
+        "seq": meta["seq"][:row],
+        "next": meta["next"][:row],
+        "top1": meta["top1"][:row],
+        "margin": meta["margin"][:row],
     }
+    if stats is not None:
+        for layer, (total, total_sq, peak) in stats.items():
+            payload[f"sum_{layer}"] = total.copy()
+            payload[f"sq_{layer}"] = total_sq.copy()
+            payload[f"max_{layer}"] = peak.copy()
+    np.savez(out / f"{name}_checkpoint.npz", **payload)
+    path = out / f"{name}_progress.json"
+    temporary = path.with_suffix(".json.tmp")
+    temporary.write_text(json.dumps({"fingerprint": stamp, "batches": batches, "rows": row}))
+    os.replace(temporary, path)
+
+
+def load_checkpoint(out, name: str, stamp: str, layers, total_rows: int, state_dim: int, stats, meta):
+    """(batches done, rows done) from a matching checkpoint, or (0, 0) to start over."""
+    path, checkpoint = out / f"{name}_progress.json", out / f"{name}_checkpoint.npz"
+    if not path.exists() or not checkpoint.exists():
+        return 0, 0
+    saved = json.loads(path.read_text())
+    if saved.get("fingerprint") != stamp:
+        print(f"  {name}: existing rows were cached with different settings, starting over", flush=True)
+        return 0, 0
+    for layer in layers:
+        file = out / f"{name}_L{layer}.npy"
+        if not file.exists() or np.load(file, mmap_mode="r").shape != (total_rows, state_dim):
+            print(f"  {name}: {file.name} is missing or the wrong shape, starting over", flush=True)
+            return 0, 0
+    arrays = np.load(checkpoint)
+    for key in meta:
+        meta[key][: int(saved["rows"])] = arrays[key]
+    for layer, (total, total_sq, peak) in stats.items():
+        total[:] = arrays[f"sum_{layer}"]
+        total_sq[:] = arrays[f"sq_{layer}"]
+        peak[:] = arrays[f"max_{layer}"]
+    return int(saved["batches"]), int(saved["rows"])
+
+
+def cache_split(target, name, items, layers, out, state_dim, config, progress_every: int = PROGRESS_EVERY) -> dict:
+    """Cache one split. Returns per-dimension statistics when the split is train, else {}.
+
+    The train split is checkpointed every `progress_every` batches, so an interrupted run continues where it
+    stopped instead of rewriting 155 GB. A checkpoint only resumes into the same settings and corpus (see
+    `fingerprint`); otherwise the split starts over. Dev splits are small and always start over.
+    """
+    total_rows = sum(len(item["resp"]) for item in items)
     meta = {
         key: np.zeros(total_rows, dtype)
         for key, dtype in (("seq", np.int32), ("next", np.int32), ("top1", np.int32), ("margin", np.float32))
@@ -238,11 +311,27 @@ def cache_split(target, name, items, layers, out, state_dim, config) -> dict:
         f"answers / {config.tokens} tokens",
         flush=True,
     )
-    row, checked, started = 0, [False], time.time()
+    stamp = fingerprint(name, layers, state_dim, total_rows, lengths, config)
+    done, row = (0, 0)
+    if reduce and config.resume:
+        done, row = load_checkpoint(out, name, stamp, layers, total_rows, state_dim, stats, meta)
+        if done:
+            print(f"  {name}: resuming after batch {done}/{len(batches)} ({row}/{total_rows} rows)", flush=True)
+    elif reduce:
+        for sidecar in (out / f"{name}_progress.json", out / f"{name}_checkpoint.npz"):
+            sidecar.unlink(missing_ok=True)
+    states = {
+        layer: np.lib.format.open_memmap(
+            out / f"{name}_L{layer}.npy", "r+" if done else "w+", np.float16, (total_rows, state_dim)
+        )
+        for layer in layers
+    }
+    checked, started, start_row = [False], time.time(), row
     pending: list[Future] = []
     pool = ThreadPoolExecutor(max_workers=config.threads)
     try:
-        for number, batch in enumerate(batches):
+        for number in range(done, len(batches)):
+            batch = batches[number]
             row += forward_batch(
                 target,
                 layers,
@@ -257,11 +346,17 @@ def cache_split(target, name, items, layers, out, state_dim, config) -> dict:
                 np.array(batch, dtype=np.int32),
                 checked,
             )
-            if number % LOG_EVERY == 0:
+            if reduce and (number + 1) % progress_every == 0:
+                while pending:  # a checkpoint must describe finished rows only
+                    pending[:] = drain(pending, stats)
+                for layer in layers:
+                    states[layer].flush()
+                save_checkpoint(out, name, layers, stamp, number + 1, row, stats, meta)
+            if number % LOG_EVERY == 0 or number == len(batches) - 1:
                 minutes = (time.time() - started) / 60
-                rate = row / max(minutes, 1e-9)
+                rate = (row - start_row) / max(minutes, 1e-9)
                 print(
-                    f"  {name} {number}/{len(batches)} batches, {row}/{total_rows} rows, "
+                    f"  {name} {number + 1}/{len(batches)} batches, {row}/{total_rows} rows, "
                     f"{minutes:.1f} min, {rate / 1e3:.0f}k rows/min",
                     flush=True,
                 )
@@ -300,6 +395,8 @@ def main(config: CacheConfig) -> None:
             size = sum(len(item["resp"]) for item in items)
     for layer, values in stats.items():
         torch.save({key: torch.from_numpy(value) for key, value in values.items()}, out / f"stats_L{layer}.pt")
+    for sidecar in (out / "train_progress.json", out / "train_checkpoint.npz"):
+        sidecar.unlink(missing_ok=True)  # the split is complete; nothing left to resume
     report = {
         "config": dataclasses.asdict(config),
         "git": git_state(),
